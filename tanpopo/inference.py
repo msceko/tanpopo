@@ -56,14 +56,20 @@ def max_statistic_pvalues(observed, null_maxima, exact=False):
     return (1.0 + exceed) / (null_maxima.size + 1.0)
 
 
-def select_modes(observed, null_maxima, alpha=0.05, exact=False):
-    """Select all modes exceeding a max-statistic FWER threshold."""
+def select_modes(observed, null_maxima, alpha=0.05, exact=False, pvalues=None):
+    """Select modes exceeding a max-statistic FWER threshold.
+
+    ``pvalues`` (e.g. non-decreasing step-down p-values, NaN once testing stopped)
+    replaces the max-statistic p-values; the leading modes with p <= alpha are selected.
+    """
     observed = np.asarray(observed, dtype=float)
     null_maxima = np.asarray(null_maxima, dtype=float)
     alpha = float(alpha)
     if not 0 < alpha < 1:
         raise ValueError("alpha must lie strictly between zero and one")
-    pvalues = max_statistic_pvalues(observed, null_maxima, exact=exact)
+    if pvalues is None:
+        pvalues = max_statistic_pvalues(observed, null_maxima, exact=exact)
+    pvalues = np.asarray(pvalues, dtype=float)
     selected = int(np.sum(np.isfinite(pvalues) & (pvalues <= alpha)))
     return ModeSelectionResult(observed, null_maxima, pvalues, alpha, selected)
 

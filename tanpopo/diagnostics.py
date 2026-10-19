@@ -4,8 +4,8 @@ from dataclasses import dataclass
 
 import numpy as np
 
-from tanpopo.inference import effective_dimension, select_modes
 from tanpopo.geometry import neighbour_spacing
+from tanpopo.inference import effective_dimension, select_modes
 from tanpopo.models import SpatialProgramModel
 
 
@@ -153,6 +153,14 @@ def _metadata_array(metadata, key):
     return None if value is None else np.asarray(value, dtype=float)
 
 
+def _padded(values, k):
+    """First k entries of a per-mode array, NaN-padded when fewer modes were tested."""
+    out = np.full(k, np.nan)
+    values = np.asarray(values, dtype=float)[:k]
+    out[: values.size] = values
+    return out
+
+
 def _names(metadata, key):
     value = metadata.get(key)
     if value is None:
@@ -168,6 +176,8 @@ def mode_diagnostics(adata, analysis_id, variant=None):
     - ``value``, ``near_degenerate_next``: the mode's eigen/singular value and whether
       it is within 5% of the next one (modes then rotate into each other);
     - ``pvalue``, ``minimum_attainable_pvalue``, ``exact_permutation``;
+    - ``sequential_pvalue`` (deflation test) and ``heldout_statistic``/``heldout_pvalue``/
+      ``heldout_adjusted_pvalue``/``heldout_coverage`` (leave-one-block-out test);
     - ``stat[<sample>]``: per-sample statistic (unit pair mass under ``n_spots``);
     - ``dominance``: largest single-sample share of the driving statistic;
     - differential only: ``group_a_statistic``, ``group_b_statistic``, ``driver``,
@@ -199,6 +209,17 @@ def mode_diagnostics(adata, analysis_id, variant=None):
     for key in ("minimum_attainable_pvalue", "exact", "n_labellings"):
         if key in inference:
             frame["exact_permutation" if key == "exact" else key] = inference[key]
+    if inference.get("sequential_pvalues") is not None:
+        frame["sequential_pvalue"] = _padded(inference["sequential_pvalues"], k)
+    heldout = inference.get("heldout") or {}
+    for key, column in (
+        ("statistic", "heldout_statistic"),
+        ("pvalues", "heldout_pvalue"),
+        ("adjusted_pvalues", "heldout_adjusted_pvalue"),
+        ("coverage", "heldout_coverage"),
+    ):
+        if heldout.get(key) is not None:
+            frame[column] = _padded(heldout[key], k)
 
     statistic = _metadata_array(metadata, "sample_mode_statistic")
     names = _names(metadata, "sample_names")

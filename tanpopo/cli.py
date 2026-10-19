@@ -241,3 +241,63 @@ ForeignMinCells = Annotated[
     int,
     typer.Option("--foreign-min-cells", min=1, help="Ignore labels/states with fewer cells in --exclude-foreign."),
 ]
+Blocks = Annotated[
+    str | None,
+    typer.Option(
+        "--blocks",
+        help=(
+            "Comma-separated exchangeable unit (e.g. patient) per input, in -ia then -ib "
+            "order. Labels are permuted over blocks and each block counts once in the contrast."
+        ),
+    ),
+]
+Strata = Annotated[
+    str | None,
+    typer.Option(
+        "--strata",
+        help="Comma-separated stratum (e.g. run) per input; permutations stay within strata.",
+    ),
+]
+Sequential = Annotated[
+    bool,
+    typer.Option(
+        "--sequential",
+        help=(
+            "Also run the deflation (step-down) permutation test; --components auto then "
+            "selects leading modes by sequential p-values instead of the max-statistic."
+        ),
+    ),
+]
+HeldoutPermutations = Annotated[
+    int,
+    typer.Option(
+        "--heldout-permutations",
+        min=0,
+        help="Labellings for the leave-one-block-out held-out test (0 = off).",
+    ),
+]
+HeldoutBasisRank = Annotated[
+    int,
+    typer.Option(
+        "--heldout-basis-rank",
+        min=1,
+        help="Leading spatial directions per sample spanning the held-out test subspace.",
+    ),
+]
+SaveOperators = Annotated[
+    bool,
+    typer.Option(
+        "--save-operators",
+        help=(
+            "Store the per-sample gene operators in the output (uns) so `tanpopo infer` "
+            "can recompute inference without the input files. Adds samples x genes^2 values."
+        ),
+    ),
+]
+DepthCovariate = Annotated[
+    bool,
+    typer.Option(
+        "--depth-covariate/--no-depth-covariate",
+        help="Residualise log_detected_genes within each sample (on by default).",
+    ),
+]

@@ -18,8 +18,6 @@ __all__ = [
     "CrossSpatialProgramModel",
 ]
 
-from tanpopo.version import __version__
-
 from tanpopo.diagnostics import (
     SpatialInformationCurveResult,
     SpatialInformationResult,
@@ -27,8 +25,10 @@ from tanpopo.diagnostics import (
     spatial_information_from_arrays,
 )
 from tanpopo.results import CrossProgramResult, ProgramResult, load_result
+from tanpopo.version import __version__
 
 __all__ += [
+    "__version__",
     "SpatialInformationResult",
     "SpatialInformationCurveResult",
     "spatial_information_from_arrays",

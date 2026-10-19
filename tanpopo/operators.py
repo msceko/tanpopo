@@ -33,8 +33,9 @@ class SpotOperatorSpec:
         groups = groups_for_operator(
             self.centering, K.shape[0], sample_groups=sample_groups, label_groups=label_groups
         )
+        # Covariates are residualised within each biological sample (block-diagonal P).
         projector = SpotProjector(
-            K.shape[0], groups=groups, covariates=covariates, tol=tol, dtype=dtype
+            K.shape[0], groups=groups, covariates=covariates, tol=tol, dtype=dtype, blocks=sample_groups
         )
         return ProjectedKernel(K, projector, dtype=dtype)
 
@@ -51,43 +52,70 @@ def groups_for_operator(operator, n, sample_groups=None, label_groups=None):
     raise ValueError("operator must be one of {'none', 'sample', 'label'}")
 
 
-def _dense_projected_block(W, projector, start, stop):
-    block = W[:, start:stop]
-    if sp.issparse(block):
-        block = block.toarray()
-    return projector.apply(np.asarray(block, dtype=projector.dtype))
+def _block_width(n_rows, block_size, budget_bytes=256e6):
+    """Genes per block so that a few dense n_rows x block arrays stay within budget."""
+    block_size = 256 if block_size is None else int(block_size)
+    fit = int(budget_bytes // (3 * 8 * max(int(n_rows), 1)))
+    return max(8, min(block_size, fit))
 
 
-def gene_expression_variance(W, projector, block_size=256, eps=0.0):
-    """diag(W^T P^T P W), computed in gene blocks.
+def gene_expression_variance(W, projector, eps=0.0):
+    """diag(W^T P^T P W): ordinary residual expression variance (sum of squares).
 
-    This is ordinary residual expression variance, not spatial autocovariance.
-    It is therefore a valid positive scaling reference for the
-    ``gene_standardized`` objective.
+    Closed form from sparse column sums; ``P W`` is never materialised. This is a valid
+    positive scaling reference for gene standardisation (never spatial autocovariance).
     """
-    W = W.tocsr() if sp.issparse(W) else sp.csr_matrix(W)
-    if block_size is None:
-        block_size = min(256, W.shape[1])
-    diag = np.empty(W.shape[1], dtype=float)
-    for start in range(0, W.shape[1], block_size):
-        stop = min(start + block_size, W.shape[1])
-        Y = _dense_projected_block(W, projector, start, stop)
-        diag[start:stop] = np.sum(Y * Y, axis=0)
-    return np.maximum(diag, eps)
+    W = sp.csr_matrix(W)
+    return np.maximum(projector.factors(W).residual_sum_of_squares(W), eps)
+
+
+def _projected_blocks(W, factors, block_size):
+    """Yield (cols, dense P W[:, cols]) in gene blocks of a sparse W."""
+    W = W.tocsc()
+    step = _block_width(W.shape[0], block_size)
+    for start in range(0, W.shape[1], step):
+        cols = slice(start, min(start + step, W.shape[1]))
+        block = W[:, cols].toarray()
+        correction = factors.correction(cols)
+        if not np.isscalar(correction):
+            block -= correction
+        yield cols, block
 
 
 def gene_spatial_covariance_diag(W, S, block_size=256):
     """diag(W^T P^T K P W), without clipping negative values."""
-    W = W.tocsr() if sp.issparse(W) else sp.csr_matrix(W)
-    if block_size is None:
-        block_size = min(256, W.shape[1])
+    W = sp.csr_matrix(W)
+    factors = S.projector.factors(W)
     diag = np.empty(W.shape[1], dtype=float)
-    for start in range(0, W.shape[1], block_size):
-        stop = min(start + block_size, W.shape[1])
-        Y = _dense_projected_block(W, S.projector, start, stop)
-        AY = S.K @ Y
-        diag[start:stop] = np.sum(Y * AY, axis=0)
+    for cols, Y in _projected_blocks(W, factors, block_size):
+        diag[cols] = np.sum(Y * (S.K @ Y), axis=0)
     return diag
+
+
+def projected_gene_operator(
+    W_left, K, projector_left, W_right=None, projector_right=None, block_size=256, dtype=np.float64
+):
+    """Dense ``(P_l W_l)^T K (P_r W_r)`` for one biological sample.
+
+    With ``W_right=None`` this is the square operator ``(P W)^T K (P W)`` (symmetrised to
+    remove round-off). Built in blocks of right-hand genes, so memory is one dense
+    ``cells x block`` array plus the genes x genes result; the projected expression is
+    never materialised in full.
+    """
+    square = W_right is None
+    W_left = sp.csr_matrix(W_left)
+    W_right = W_left if square else sp.csr_matrix(W_right)
+    f_left = projector_left.factors(W_left)
+    f_right = f_left if square else projector_right.factors(W_right)
+    K = K.tocsr()
+    out = np.empty((W_left.shape[1], W_right.shape[1]), dtype=float)
+    for cols, X in _projected_blocks(W_right, f_right, block_size):
+        Y = K @ X
+        part = f_left.subtract_transpose_product(Y)
+        out[:, cols] = W_left.T @ Y - part
+    if square:
+        out = 0.5 * (out + out.T)
+    return out.astype(dtype, copy=False)
 
 
 def expression_scale_from_variance(variance, eps=1e-12, exponent=1.0):
@@ -113,7 +141,6 @@ class GeneKernel:
 
     def __init__(self, W, S, gene_scale=None, dtype=np.float64):
         self.W = W.tocsr() if sp.issparse(W) else sp.csr_matrix(W, dtype=dtype)
-        self.Wcsc = self.W.tocsc(copy=False)
         self.S = S
         self.gene_scale = None if gene_scale is None else np.asarray(gene_scale, dtype=dtype)
         self.dtype = np.dtype(dtype)
@@ -132,7 +159,7 @@ class GeneKernel:
         X = self._prepare(X)
         U = self.W @ X
         U = self.S.apply(U)
-        Y = self.Wcsc.T @ U
+        Y = self.W.T @ U
         if self.gene_scale is not None:
             Y = self.gene_scale[:, None] * Y
         return np.asarray(Y[:, 0] if was_vector else Y, dtype=self.dtype)
@@ -147,36 +174,6 @@ class GeneKernel:
 
     def loadings_from_solver_vectors(self, vectors):
         return self._prepare(vectors)
-
-    def scores_from_loadings(self, loadings):
-        return self.S.projector.apply(self.W @ loadings)
-
-
-class SumGeneOperator:
-    def __init__(self, terms, dtype=np.float64):
-        self.terms = [(float(w), op) for w, op in terms if float(w) != 0]
-        if not self.terms:
-            raise ValueError("SumGeneOperator received no nonzero terms")
-        self.shape = self.terms[0][1].shape
-        self.dtype = np.dtype(dtype)
-
-    def apply(self, X):
-        was_vector = np.asarray(X).ndim == 1
-        X2 = np.asarray(X, dtype=self.dtype)
-        if was_vector:
-            X2 = X2[:, None]
-        Y = np.zeros((self.shape[0], X2.shape[1]), dtype=self.dtype)
-        for weight, op in self.terms:
-            Y += weight * op.apply(X2)
-        return Y[:, 0] if was_vector else Y
-
-    def as_scipy(self):
-        return LinearOperator(
-            self.shape,
-            matvec=lambda x: self.apply(x),
-            matmat=lambda X: self.apply(X),
-            dtype=self.dtype,
-        )
 
 
 class ProjectedExpressionOperator(LinearOperator):
@@ -356,7 +353,6 @@ class BilinearGeneOperator:
         dtype=np.float64,
     ):
         self.W = W.tocsr() if sp.issparse(W) else sp.csr_matrix(W, dtype=dtype)
-        self.Wcsc = self.W.tocsc(copy=False)
         self.K = K.tocsr().astype(dtype, copy=False)
         self.left = left_transform
         self.right = left_transform if right_transform is None else right_transform
@@ -369,7 +365,7 @@ class BilinearGeneOperator:
         U = right.apply(U)
         U = K @ U
         U = left.adjoint(U)
-        return np.asarray(self.Wcsc.T @ U)
+        return np.asarray(self.W.T @ U)
 
     def apply(self, X):
         was_vector = np.asarray(X).ndim == 1

@@ -4,7 +4,6 @@ from typer.testing import CliRunner
 
 from tanpopo.workflows import _apply_mode_inference, app
 
-
 runner = CliRunner()
 
 
@@ -23,6 +22,7 @@ def test_release_cli_lists_core_and_utility_commands():
         "inspect",
         "preprocess",
         "export",
+        "infer",
         "compare",
         "compare-spots",
         "plot",

@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from functools import cached_property
 
 import numpy as np
 import pandas as pd
@@ -200,10 +199,6 @@ class SampleData:
     @property
     def n_genes(self):
         return self.W.shape[1]
-
-    @cached_property
-    def Wcsc(self):
-        return self.W.tocsc(copy=False)
 
 
 @dataclass

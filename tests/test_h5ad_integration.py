@@ -1,13 +1,11 @@
 from pathlib import Path
 
+import anndata as ad
 import numpy as np
-import pytest
 from typer.testing import CliRunner
 
-ad = pytest.importorskip("anndata")
 from tanpopo.results import ProgramResult, load_result
 from tanpopo.workflows import app
-
 
 runner = CliRunner()
 
@@ -106,3 +104,40 @@ def test_baseline_pca_uses_schema_without_scanpy(tmp_path: Path):
     variance_ratio = stored.uns["tanpopo"]["pca"]["result_metadata"]["default"]["variance_ratio"]
     assert np.all(np.asarray(variance_ratio) >= 0)
     assert np.asarray(variance_ratio).sum() <= 1.0 + 1e-8
+
+
+def test_differential_cli_saves_operators_and_infer_recomputes(tmp_path: Path):
+    paths = []
+    for i in range(5):
+        path = tmp_path / f"s{i}.h5ad"
+        _example_adata(seed=600 + i).write_h5ad(path)
+        paths.append(str(path))
+    output = tmp_path / "diff.h5ad"
+    args = ["differential", "-ia", paths[0], "-ia", paths[1], "-ia", paths[2]]
+    args += ["-ib", paths[3], "-ib", paths[4], "-o", str(output), "-id", "d", "-r", "1.5", "-k", "2"]
+    args += ["--min-counts", "0", "--blocks", "p1,p1,p2,p3,p4", "--permutations", "50"]
+    args += ["--sequential", "--heldout-permutations", "50", "--save-operators"]
+    fitted = runner.invoke(app, args)
+    assert fitted.exit_code == 0, fitted.output
+
+    stored = ad.read_h5ad(output)
+    metadata = stored.uns["tanpopo"]["d"]["result_metadata"]["default"]
+    first = metadata["mode_inference"]
+    assert first["exact"] and first["n_labellings"] == 6
+    assert len(first["sequential_pvalues"]) == 2
+    assert first["heldout"]["pvalues"].shape == (2,)
+    assert list(metadata["units"]) == ["p1", "p2", "p3", "p4"]
+    assert "log_detected_genes" in stored.uns["tanpopo"]["d"]["preprocessing"]["covariates"]
+    assert metadata["operator_cache"]["operators"].shape[0] == 5
+
+    recomputed = tmp_path / "infer.h5ad"
+    inferred = runner.invoke(
+        app,
+        ["infer", "-i", str(output), "-o", str(recomputed), "-id", "d", "--permutations", "50",
+         "--sequential", "--heldout-permutations", "50"],
+    )
+    assert inferred.exit_code == 0, inferred.output
+    second = ad.read_h5ad(recomputed).uns["tanpopo"]["d"]["result_metadata"]["default"]["mode_inference"]
+    for key in ("pvalues", "sequential_pvalues"):
+        np.testing.assert_allclose(second[key], first[key])
+    np.testing.assert_allclose(second["heldout"]["statistic"], first["heldout"]["statistic"])

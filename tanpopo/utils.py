@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-from collections.abc import Iterable
 from contextlib import contextmanager
 from time import perf_counter
 
@@ -36,11 +35,6 @@ def get_counts_matrix(adata, sparse=True, layer=None):
     return X
 
 
-def center_columns(X):
-    X = np.asarray(X)
-    return X - X.mean(axis=0, keepdims=True)
-
-
 def column_normalize(X, eps=1e-12):
     X = np.asarray(X, dtype=float)
     norms = np.linalg.norm(X, axis=0, keepdims=True)
@@ -52,9 +46,9 @@ def timed(label: str, enabled: bool, sink=print):
     if not enabled:
         yield
         return
-    sink(label, end="")
     t0 = perf_counter()
     try:
         yield
     finally:
-        sink(f": {perf_counter() - t0:.2f} s")
+        # Printed on completion so nested timers do not interleave.
+        sink(f"{label}: {perf_counter() - t0:.2f} s")

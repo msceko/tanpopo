@@ -2,6 +2,32 @@
 
 ## Unreleased
 
+### Phase 1: exact operator cache and valid inference
+
+- `differential` and `cross-differential` (covariance objectives) now solve from an exact
+  per-section operator cache (`tanpopo.cache.OperatorCache`). Permutation tests no longer
+  refit on cells; results match the previous refits to solver precision.
+- Covariates are residualised **within each section** (block-diagonal projector; each
+  section has its own slopes). Results change when `--covariates` is used.
+- Differential workflows residualise `log_detected_genes` by default
+  (`--no-depth-covariate` to disable).
+- `--blocks` / `--strata`: block (patient) permutation with block-weighted contrasts and
+  within-stratum labellings (`tanpopo.contrast.ContrastDesign`).
+- `--sequential`: deflation (step-down) permutation test; `--components auto` selects with
+  it when given.
+- `--heldout-permutations` / `--heldout-basis-rank`: in-package leave-one-block-out test with
+  permutation around the whole loop (replaces `results/lesion_work/cv_heldout.py`).
+- `--save-operators` and the new `tanpopo infer` command recompute inference from the
+  output file.
+- Square kernels are built without the identity-pair LIL pass; projected gene operators,
+  diagonals and variances use low-rank projector factors instead of dense projected
+  copies; the duplicate CSC expression copies were removed.
+- Removed dead code (`SumGeneOperator`, `GeneKernel.scores_from_loadings`,
+  `utils.center_columns`, refit-based contrast helpers). `requires-python >= 3.10`;
+  LICENSE, CITATION.cff, ruff and GitHub Actions CI added.
+
+### Earlier unreleased changes
+
 - Added `--scale-exponent` (alpha in [0, 1]) interpolating `covariance` (0) and
   `gene_standardized` (1) by scaling genes with residual variance^(-alpha/2); permutation
   nulls use the same exponent. Not available for `gain`.
@@ -64,7 +90,7 @@ Release-oriented geometry branch cleanup.
 - Added optional dependency groups for plotting, Leiden clustering and GSEA.
 - Renamed the public CLI around a small related command family: `programs`, `shared`,
   `differential`, `cross`, `cross-shared`, `cross-differential`, `decompose-labels` and
-  `baseline-pca`.
+  `baseline-pca` (since renamed `pca`).
 
 ### Cleanup
 

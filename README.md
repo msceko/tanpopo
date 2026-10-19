@@ -233,6 +233,47 @@ they do not carry a group-direction sign. The signed biological object is each r
 component of the group-A minus group-B cross-covariance matrix. Per-sample mode
 covariances are stored to aid interpretation.
 
+## Differential inference
+
+`differential` and `cross-differential` (covariance objectives) build one exact gene-space
+operator per section once, `M_s = (P_s W_s)^T K_s (P_s W_s)` (cross: target x neighbour).
+Any group contrast is then `D (sum_s c_s w_s M_s) D`, so permutations, held-out folds and
+deflation steps are dense eigen/singular solves that never revisit cells.
+
+```bash
+tanpopo differential -ia A1.h5ad -ia A2.h5ad -ia A3.h5ad -ib B1.h5ad -ib B2.h5ad -ib B3.h5ad \
+  --blocks P1,P1,P2,P3,P4,P5 --strata R1,R1,R2,R1,R1,R2 \
+  --components auto --permutations 1000 --sequential \
+  --heldout-permutations 1000 --save-operators -o differential.h5ad
+```
+
+- `--blocks` gives the exchangeable unit (e.g. patient) of each input, in `-ia` then `-ib`
+  order. Labels are permuted over blocks, a block never splits between groups, and each
+  block counts once in the contrast (`c_s = +-1 / (n_units_in_group x n_sections_of_block)`).
+  Without it every section is its own unit.
+- `--strata` (e.g. sequencing run) restricts permutations to within strata. Labellings are
+  enumerated exactly when `--permutations` covers them.
+- `--sequential` adds a deflation (step-down) permutation test after Vitale et al. (2017):
+  the null for mode j is the leading statistic of each relabelled operator after projecting
+  out observed modes 0..j-1, so subdominant modes are not judged against the dominant one.
+  p-values are non-decreasing; with `--components auto` selection stops at the first mode
+  with p > `--mode-alpha` and uses these p-values.
+- `--heldout-permutations N` runs a leave-one-block-out test: for every labelling the
+  contrast is refitted without each block, the full-data mode is matched to its best refit
+  mode, the left-out block is scored on it, and a Welch t compares groups. The whole loop is
+  repeated for every relabelling, so the p-value accounts for the matching. Computation uses
+  a label-free subspace of each section's leading `--heldout-basis-rank` spatial directions;
+  `coverage` reports how much of each mode lies in it. Needs two blocks per group.
+- `--depth-covariate` (default on) residualises `log_detected_genes` within each section;
+  `--no-depth-covariate` restores the previous behaviour.
+- `--save-operators` stores the per-section operators in `uns` (sections x active genes^2
+  values; use `--dtype float32` to halve them). `tanpopo infer -i differential.h5ad -id
+  <analysis-id> --permutations 5000 --sequential --heldout-permutations 2000` then
+  recomputes inference for the stored modes without the inputs.
+
+`export --diagnostics` adds `sequential_pvalue`, `heldout_statistic`, `heldout_pvalue`,
+`heldout_adjusted_pvalue` (max over modes) and `heldout_coverage` columns.
+
 ## Automatic spatial mode selection
 
 A fixed mode count is still accepted:

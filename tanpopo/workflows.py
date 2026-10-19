@@ -5,15 +5,24 @@ from pathlib import Path
 import numpy as np
 import typer
 
+from tanpopo.analysis import (
+    compare_cross_results,
+    compare_program_results,
+)
+from tanpopo.analysis import (
+    compare_spot_modes as compare_spot_mode_results,
+)
 from tanpopo.cli import (
+    Blocks,
     Components,
     Covariates,
+    DepthCovariate,
     DistanceBins,
     Dtype,
     Dtypes,
     Exclude,
-    ExperimentId,
     ExcludeForeign,
+    ExperimentId,
     ExpressionRank,
     FixedComponents,
     ForeignLabelKey,
@@ -24,6 +33,8 @@ from tanpopo.cli import (
     GeometryNormalisationTypes,
     GraphNormalisation,
     GraphNormalisationTypes,
+    HeldoutBasisRank,
+    HeldoutPermutations,
     Include,
     InputPath,
     InputPaths,
@@ -46,14 +57,18 @@ from tanpopo.cli import (
     SampleNames,
     SampleWeighting,
     SampleWeightingTypes,
+    SaveOperators,
     ScaleExponent,
+    Sequential,
     SpotOperator,
     SpotOperatorTypes,
+    Strata,
     TargetLabels,
     TargetSum,
     Transform,
     Verbose,
 )
+from tanpopo.contrast import ContrastInference
 from tanpopo.data import (
     Groups,
     apply_gene_mask,
@@ -61,29 +76,36 @@ from tanpopo.data import (
     foreign_gene_mask,
     get_spatial_from_anndata,
 )
-from tanpopo.io import (
-    add_metadata,
-    load_preprocess_sample,
-    load_preprocess_samples,
-    geometry_diagnostics_cfg,
-    model_cfg,
-    preprocess_cfg,
-    store_cross_result,
-    store_multi_sample_result,
-    store_sample_result,
-    store_multi_sample_cross_result,
-)
-from tanpopo.geometry import neighbour_spacing
-from tanpopo.analysis import (
-    compare_cross_results,
-    compare_program_results,
-    compare_spot_modes as compare_spot_mode_results,
-)
 from tanpopo.diagnostics import (
     mode_diagnostics,
     spatial_information_curve_from_arrays,
     spatial_information_from_arrays,
 )
+from tanpopo.geometry import neighbour_spacing
+from tanpopo.inference import max_statistic_pvalues
+from tanpopo.io import (
+    add_metadata,
+    geometry_diagnostics_cfg,
+    load_preprocess_sample,
+    load_preprocess_samples,
+    model_cfg,
+    preprocess_cfg,
+    store_cross_result,
+    store_multi_sample_cross_result,
+    store_multi_sample_result,
+    store_sample_result,
+)
+from tanpopo.models import (
+    CrossSpatialProgramModel,
+    DifferentialCrossSpatialProgramModel,
+    DifferentialSpatialProgramModel,
+    LabelDecompositionModel,
+    SharedCrossSpatialProgramModel,
+    SharedSpatialProgramModel,
+    SpatialProgramModel,
+)
+from tanpopo.operators import gene_expression_variance, projected_svd
+from tanpopo.projection import SpotProjector
 from tanpopo.results import (
     CrossProgramResult,
     ProgramResult,
@@ -91,19 +113,7 @@ from tanpopo.results import (
     load_result,
     register_program_result,
 )
-from tanpopo.operators import gene_expression_variance, projected_svd
-from tanpopo.projection import SpotProjector
-from tanpopo.models import (
-    CrossSpatialProgramModel,
-    DifferentialCrossSpatialProgramModel,
-    DifferentialSpatialProgramModel,
-    SharedCrossSpatialProgramModel,
-    LabelDecompositionModel,
-    SharedSpatialProgramModel,
-    SpatialProgramModel,
-)
-from tanpopo.utils import as_value, pd_dtype
-
+from tanpopo.utils import as_value, timed
 
 app = typer.Typer(
     name="tanpopo",
@@ -251,20 +261,33 @@ def _masked(W, keep):
     return apply_gene_mask(W, keep)
 
 
-def _apply_mode_inference(model, automatic, permutations, alpha, seed):
+def _apply_mode_inference(
+    model,
+    automatic,
+    permutations,
+    alpha,
+    seed,
+    sequential=False,
+    heldout_permutations=0,
+    heldout_basis_rank=50,
+):
     permutations = int(permutations)
     if automatic and not 0 < float(alpha) < 1:
         raise typer.BadParameter("--mode-alpha must lie strictly between 0 and 1")
     if automatic and permutations <= 0:
         raise typer.BadParameter("--components auto requires --permutations > 0")
+    if sequential and permutations <= 0:
+        raise typer.BadParameter("--sequential requires --permutations > 0")
     if automatic and 1.0 / (permutations + 1.0) > float(alpha):
         minimum = int(np.ceil(1.0 / float(alpha) - 1.0))
         raise typer.BadParameter(
             f"--components auto at --mode-alpha {alpha:g} requires at least "
             f"{minimum} permutations for sufficient p-value resolution"
         )
+    verbose = getattr(model, "verbose", False)
     if permutations > 0:
-        model.permutation_test(permutations, seed=seed)
+        with timed(f"Permutation test ({permutations})", verbose):
+            model.permutation_test(permutations, seed=seed)
     metadata = {"automatic": bool(automatic), "permutations": permutations}
     if hasattr(model, "permutation_exact_"):
         metadata.update(
@@ -280,22 +303,64 @@ def _apply_mode_inference(model, automatic, permutations, alpha, seed):
                 f"Only {model.permutation_labellings_} distinct group labellings exist, so no "
                 f"mode can reach --mode-alpha {alpha:g}; choose fixed --components"
             )
-    if automatic:
-        selection = model.select_modes(alpha=alpha)
-        metadata.update(selection.summary())
-        metadata["pvalues"] = selection.pvalues
-        metadata["null_maxima"] = selection.null_maxima
-        model.truncate_modes(selection.selected_modes)
-    elif permutations > 0:
+    if permutations > 0:
         metadata["pvalues"] = np.asarray(model.permutation_pvalues_)
-        if hasattr(model, "permutation_max_eigenvalues_"):
-            metadata["null_maxima"] = np.asarray(model.permutation_max_eigenvalues_)
-        elif hasattr(model, "permutation_max_singular_values_"):
-            metadata["null_maxima"] = np.asarray(model.permutation_max_singular_values_)
+        null = getattr(model, "permutation_max_eigenvalues_", None)
+        if null is None:
+            null = model.permutation_max_singular_values_
+        metadata["null_maxima"] = np.asarray(null)
+    if sequential:
+        with timed("Sequential test", verbose):
+            metadata["sequential_pvalues"] = np.asarray(
+                model.sequential_test(permutations, seed=seed, alpha=float(alpha) if automatic else None)
+            )
+    if automatic:
+        selection = model.select_modes(alpha=alpha, sequential=sequential)
+        metadata.update(selection.summary())
+        metadata["selection_method"] = "sequential" if sequential else "max_statistic"
+        model.truncate_modes(selection.selected_modes)
     metadata["reported_modes"] = int(
         len(model.singular_values) if hasattr(model, "singular_values") else len(model.eigenvalues)
     )
+    if heldout_permutations > 0 and metadata["reported_modes"] > 0:
+        try:
+            with timed(f"Held-out test ({heldout_permutations})", verbose):
+                metadata["heldout"] = model.heldout_test(
+                    heldout_permutations, seed=seed, basis_rank=heldout_basis_rank
+                )
+        except ValueError as error:
+            raise typer.BadParameter(str(error)) from error
     return metadata
+
+
+def _per_input(text, n, option):
+    """Comma-separated values, one per input file (None when the option is omitted)."""
+    if text is None:
+        return None
+    values = [x.strip() for x in text.split(",")]
+    if len(values) != n:
+        raise typer.BadParameter(f"{option} needs one value per input ({n}), got {len(values)}")
+    return values
+
+
+def _with_depth_covariate(covariates, enabled):
+    if not enabled:
+        return covariates
+    names = [] if covariates is None else [x.strip() for x in covariates.split(",") if x.strip()]
+    if "log_detected_genes" not in names:
+        names.append("log_detected_genes")
+    return ",".join(names)
+
+
+def _contrast_extra(model, save_operators):
+    """Design metadata for differential results, plus the operator cache when requested."""
+    design = model.design_
+    extra = {"blocks": np.asarray(design.blocks), "units": np.asarray(design.units)}
+    if design.strata is not None:
+        extra["strata"] = np.asarray(design.strata)
+    if save_operators:
+        extra["operator_cache"] = model.contrast_inference().to_record()
+    return extra
 
 
 def _pre_args(
@@ -618,6 +683,13 @@ def differential(
     target_sum: TargetSum = None,
     covariates: Covariates = None,
     permutations: Permutations = 0,
+    blocks: Blocks = None,
+    strata: Strata = None,
+    sequential: Sequential = False,
+    heldout_permutations: HeldoutPermutations = 0,
+    heldout_basis_rank: HeldoutBasisRank = 50,
+    save_operators: SaveOperators = False,
+    depth_covariate: DepthCovariate = True,
     scale_exponent: ScaleExponent = None,
     exclude_foreign: ExcludeForeign = False,
     foreign_threshold: ForeignThreshold = 0.2,
@@ -631,6 +703,8 @@ def differential(
     if not fnames_a or not fnames_b:
         raise typer.BadParameter("At least one sample is required in each group")
     fnames = list(fnames_a) + list(fnames_b)
+    blocks = _per_input(blocks, len(fnames), "--blocks")
+    strata = _per_input(strata, len(fnames), "--strata")
     objective_value = as_value(objective)
     fit_components, automatic = _component_plan(n_components, max_components)
     pre = _pre_args(
@@ -638,7 +712,7 @@ def differential(
         transform,
         min_counts,
         min_spot_fraction,
-        covariates,
+        _with_depth_covariate(covariates, depth_covariate),
         label_key,
         layer,
         include,
@@ -673,6 +747,8 @@ def differential(
         radius,
         positive_samples=range(n_a),
         negative_samples=range(n_a, len(fnames)),
+        blocks=blocks,
+        strata=strata,
         objective=objective_value,
         spot_operator=as_value(spot_operator),
         sample_weighting=as_value(sample_weighting),
@@ -685,9 +761,19 @@ def differential(
         verbose=verbose,
         scale_exponent=scale_exponent,
     ).fit(_masked(W, keep), coords, fit_components, labels=labels, covariates=covs, masks=masks)
-    inference = _apply_mode_inference(model, automatic, permutations, mode_alpha, seed)
+    inference = _apply_mode_inference(
+        model,
+        automatic,
+        permutations,
+        mode_alpha,
+        seed,
+        sequential=sequential,
+        heldout_permutations=heldout_permutations,
+        heldout_basis_rank=heldout_basis_rank,
+    )
     key = "" if target is None else f"_{str(target).replace(' ', '_')}"
     combined = store_multi_sample_result(adatas, sample_names, model, analysis_id, key)
+    contrast = _contrast_extra(model, save_operators)
     _store_gene_columns(
         combined.var, f"tanpopo_{analysis_id}{key}", included, getattr(model, "gene_scale_", None)
     )
@@ -705,6 +791,7 @@ def differential(
             "permutations": int(permutations),
             "geometry_diagnostics": geometry_diagnostics_cfg(model, sample_names),
             "mode_inference": inference,
+            **contrast,
             "gene_selection": gene_meta,
         },
         variant="default" if target is None else key.lstrip("_"),
@@ -989,6 +1076,13 @@ def cross_differential(
     target_sum: TargetSum = None,
     covariates: Covariates = None,
     permutations: Permutations = 0,
+    blocks: Blocks = None,
+    strata: Strata = None,
+    sequential: Sequential = False,
+    heldout_permutations: HeldoutPermutations = 0,
+    heldout_basis_rank: HeldoutBasisRank = 50,
+    save_operators: SaveOperators = False,
+    depth_covariate: DepthCovariate = True,
     scale_exponent: ScaleExponent = None,
     exclude_foreign: ExcludeForeign = False,
     foreign_threshold: ForeignThreshold = 0.2,
@@ -1002,12 +1096,14 @@ def cross_differential(
     if not fnames_a or not fnames_b:
         raise typer.BadParameter("At least one sample is required in each group")
     fnames = list(fnames_a) + list(fnames_b)
+    blocks = _per_input(blocks, len(fnames), "--blocks")
+    strata = _per_input(strata, len(fnames), "--strata")
     pre = _pre_args(
         target_sum,
         transform,
         min_counts,
         min_spot_fraction,
-        covariates,
+        _with_depth_covariate(covariates, depth_covariate),
         label_key,
         layer,
         include,
@@ -1039,6 +1135,8 @@ def cross_differential(
         radius,
         positive_samples=range(n_a),
         negative_samples=range(n_a, len(fnames)),
+        blocks=blocks,
+        strata=strata,
         objective=as_value(objective),
         sample_weighting=as_value(sample_weighting),
         expression_rank=expression_rank,
@@ -1059,8 +1157,18 @@ def cross_differential(
         target_gene_mask=keep_t,
         neighbour_gene_mask=keep_n,
     )
-    inference = _apply_mode_inference(model, automatic, permutations, mode_alpha, seed)
+    inference = _apply_mode_inference(
+        model,
+        automatic,
+        permutations,
+        mode_alpha,
+        seed,
+        sequential=sequential,
+        heldout_permutations=heldout_permutations,
+        heldout_basis_rank=heldout_basis_rank,
+    )
     combined = store_multi_sample_cross_result(adatas, sample_names, model, analysis_id)
+    contrast = _contrast_extra(model, save_operators)
     _store_gene_columns(
         combined.var,
         f"tanpopo_{analysis_id}_target",
@@ -1087,6 +1195,7 @@ def cross_differential(
             "permutations": int(permutations),
             "geometry_diagnostics": geometry_diagnostics_cfg(model, sample_names),
             "mode_inference": inference,
+            **contrast,
             "gene_selection": {"target": meta_t, "neighbour": meta_n},
         },
         analysis_type="differential_cross",
@@ -1278,7 +1387,7 @@ def pca(
         loadings = np.asarray(Vt.T)
         scores = np.asarray(U * singular[None, :])
         variance = np.square(singular) / max(n_selected - 1, 1)
-        total_ss = float(gene_expression_variance(W_sub, projector, block_size=256).sum())
+        total_ss = float(gene_expression_variance(W_sub, projector).sum())
         variance_ratio = np.divide(
             np.square(singular),
             total_ss,
@@ -1399,6 +1508,56 @@ def preprocess_sample(
         raise typer.BadParameter("--output is required")
     adata.write_h5ad(output)
     return adata
+
+
+@app.command("infer", no_args_is_help=True)
+def infer_result(
+    fname: InputPath,
+    output: OutputPath = None,
+    analysis_id: str = typer.Option("differential", "--analysis-id", "-id"),
+    variant: str | None = typer.Option(None, "--variant"),
+    permutations: Permutations = 1000,
+    sequential: Sequential = False,
+    heldout_permutations: HeldoutPermutations = 0,
+    heldout_basis_rank: HeldoutBasisRank = 50,
+    seed: RandomSeed = 0,
+):
+    """Recompute differential mode inference from operators stored with --save-operators."""
+    adata = _read_h5ad(fname)
+    result = load_result(adata, analysis_id, variant=variant)
+    metadata = adata.uns["tanpopo"][analysis_id]["result_metadata"][result.variant]
+    if "operator_cache" not in metadata:
+        raise typer.BadParameter(f"{analysis_id!r} was not fitted with --save-operators")
+    inference = ContrastInference.from_record(metadata["operator_cache"])
+    stored = np.asarray(result.values, dtype=float)
+    if stored.size == 0:
+        raise typer.BadParameter(f"{analysis_id!r} has no reported modes")
+    values, left, right = inference.solve(len(stored))
+    if not np.allclose(values, stored, rtol=1e-6, atol=0):
+        raise ValueError("Stored operators do not reproduce the stored modes")
+    design = inference.design
+    observed = np.abs(values)
+    null, exact, total = inference.permutation_test(permutations, seed)
+    record = {
+        "automatic": False,
+        "permutations": int(permutations),
+        "exact": bool(exact),
+        "n_labellings": int(total),
+        "permutation_draws": int(len(null)),
+        "minimum_attainable_pvalue": float(design.minimum_pvalue(exact, total, len(null))),
+        "pvalues": max_statistic_pvalues(observed, null, exact=exact),
+        "null_maxima": null,
+        "reported_modes": int(len(values)),
+        "recomputed_from_operators": True,
+    }
+    if sequential:
+        record["sequential_pvalues"] = inference.sequential_test(values, left, right, permutations, seed)[0]
+    if heldout_permutations > 0:
+        record["heldout"] = inference.heldout_test(
+            len(values), heldout_permutations, seed, heldout_basis_rank, left, None if inference.square else right
+        )
+    metadata["mode_inference"] = record
+    adata.write_h5ad(output or fname)
 
 
 @app.command("export", no_args_is_help=True)

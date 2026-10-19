@@ -6,7 +6,6 @@ import numpy as np
 import scipy.sparse as sp
 from scipy.spatial import cKDTree
 
-
 VALID_GEOMETRY_NORMALISATIONS = {"none", "mass", "distance"}
 
 
@@ -66,29 +65,6 @@ def _bipartite_normalize(K, eps=1e-12):
     return (sp.diags(row_inv, format="csr") @ K @ sp.diags(col_inv, format="csr")).tocsr()
 
 
-def _remove_identity_pairs(K, row_ids, col_ids):
-    """Remove pairs referring to the same original observation.
-
-    This is the rectangular analogue of a zero diagonal. The row and column
-    positions need not coincide, so original observation IDs are used rather than
-    matrix diagonal indices.
-    """
-    row_ids = np.asarray(row_ids)
-    col_ids = np.asarray(col_ids)
-    if row_ids.shape != (K.shape[0],) or col_ids.shape != (K.shape[1],):
-        raise ValueError("row_ids and col_ids must align with the pair kernel")
-    common, row_pos, col_pos = np.intersect1d(
-        row_ids, col_ids, assume_unique=False, return_indices=True
-    )
-    if common.size == 0:
-        return K.tocsr(), 0
-    K = K.tolil(copy=True)
-    K[row_pos, col_pos] = 0
-    K = K.tocsr()
-    K.eliminate_zeros()
-    return K, int(common.size)
-
-
 def kernel_matrix_sparse(
     coords,
     radius,
@@ -117,27 +93,31 @@ def kernel_matrix_sparse(
         raise ValueError("radius must be positive")
 
     tree_centres = cKDTree(coords)
-    tree_query = cKDTree(query)
+    tree_query = tree_centres if square else cKDTree(query)
     D = tree_centres.sparse_distance_matrix(
         tree_query, max_distance=radius, output_type="coo_matrix"
     )
-    weights = wendland_c2(D.data / radius).astype(dtype, copy=False)
-    K = sp.csr_matrix(
-        (weights, (D.row, D.col)), shape=(coords.shape[0], query.shape[0]), dtype=dtype
-    )
-    K.sum_duplicates()
-
-    if square:
-        K = K.maximum(K.T).tocsr()
-        if zero_diagonal:
-            K.setdiag(0)
-            K.eliminate_zeros()
-    elif exclude_identity_pairs:
+    rows, cols, distances = D.row, D.col, D.data
+    # Self-pairs are dropped on the COO arrays (no setdiag/LIL round trips). A square
+    # query already lists both (i, j) and (j, i), so the kernel is symmetric as built.
+    if square and zero_diagonal:
+        keep = rows != cols
+    elif not square and exclude_identity_pairs:
         if row_ids is None or query_ids is None:
             raise ValueError(
                 "row_ids and query_ids are required when excluding rectangular identity pairs"
             )
-        K, _ = _remove_identity_pairs(K, row_ids, query_ids)
+        row_ids, query_ids = np.asarray(row_ids), np.asarray(query_ids)
+        if row_ids.shape != (coords.shape[0],) or query_ids.shape != (query.shape[0],):
+            raise ValueError("row_ids and query_ids must align with the pair kernel")
+        keep = row_ids[rows] != query_ids[cols]
+    else:
+        keep = slice(None)
+    weights = wendland_c2(distances[keep] / radius).astype(dtype, copy=False)
+    K = sp.csr_matrix(
+        (weights, (rows[keep], cols[keep])), shape=(coords.shape[0], query.shape[0]), dtype=dtype
+    )
+    K.sum_duplicates()
 
     _warn_connectivity(K, radius, check_columns=not square)
     if normalisation == "symmetric":
