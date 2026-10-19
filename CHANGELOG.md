@@ -1,5 +1,32 @@
 # Changelog
 
+## Unreleased
+
+- Added `--scale-exponent` (alpha in [0, 1]) interpolating `covariance` (0) and
+  `gene_standardized` (1) by scaling genes with residual variance^(-alpha/2); permutation
+  nulls use the same exponent. Not available for `gain`.
+- Added `--exclude-foreign` / `--foreign-threshold` / `--foreign-label-key` /
+  `--foreign-min-cells`: per-analysis gene masks for segmentation-spillover genes. With
+  fine states the test compares like with like, which keeps minority-state markers. The
+  masks are recorded in `var["tanpopo_<id>_gene_included"]` (cross:
+  target/neighbour columns) and `gene_selection` metadata.
+- Stored per-sample mode statistics, Moran's I and depth correlations for every model, and
+  mirror cosines for cross modes; added `export --diagnostics`.
+- Sample-label permutation tests now enumerate all labellings exactly when the requested
+  permutation count covers them, and record `minimum_attainable_pvalue`; automatic mode
+  selection rejects designs that cannot reach `--mode-alpha`.
+- With `--scale-exponent > 0` the per-gene scale is stored in
+  `var["tanpopo_<id>_gene_scale"]`. Loadings are projection weights, and the expression
+  pattern is `loadings / scale**2`.
+- Cross-model per-sample statistics are now in solver units for scaled objectives
+  (previously off by the loading norms under `gene_standardized`), so
+  `sum_s c_s * statistic_s` equals the singular value.
+- Exact permutation p-values count tied labellings (relative tolerance 1e-7). Balanced
+  designs report the 2 / C(n, n_A) floor. Automatic selection uses exact p-values.
+- `decompose-labels` drops numerically null between-label modes (rank <= n_labels - 1).
+- `log_total_counts` warns when computed from a non-integer layer.
+- Tests and docs use the registered `pca` command name.
+
 ## 0.3.0
 
 Release-oriented geometry branch cleanup.

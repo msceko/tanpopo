@@ -13,8 +13,12 @@ from tanpopo.cli import (
     Dtypes,
     Exclude,
     ExperimentId,
+    ExcludeForeign,
     ExpressionRank,
     FixedComponents,
+    ForeignLabelKey,
+    ForeignMinCells,
+    ForeignThreshold,
     GainRidge,
     GeometryNormalisation,
     GeometryNormalisationTypes,
@@ -42,6 +46,7 @@ from tanpopo.cli import (
     SampleNames,
     SampleWeighting,
     SampleWeightingTypes,
+    ScaleExponent,
     SpotOperator,
     SpotOperatorTypes,
     TargetLabels,
@@ -49,7 +54,13 @@ from tanpopo.cli import (
     Transform,
     Verbose,
 )
-from tanpopo.data import Groups, get_spatial_from_anndata
+from tanpopo.data import (
+    Groups,
+    apply_gene_mask,
+    expressed_gene_mask,
+    foreign_gene_mask,
+    get_spatial_from_anndata,
+)
 from tanpopo.io import (
     add_metadata,
     load_preprocess_sample,
@@ -69,6 +80,7 @@ from tanpopo.analysis import (
     compare_spot_modes as compare_spot_mode_results,
 )
 from tanpopo.diagnostics import (
+    mode_diagnostics,
     spatial_information_curve_from_arrays,
     spatial_information_from_arrays,
 )
@@ -178,6 +190,67 @@ def _component_plan(components, max_components):
     return value, False
 
 
+def _gene_selection(W, label_arrays, targets, masks, exclude_foreign, threshold, fine=None):
+    """Genes entering one analysed population.
+
+    Returns ``(keep, included, metadata)``. ``keep`` is the foreign-gene filter (None when
+    no exclusion was requested); ``included`` marks genes that can carry a loading:
+    kept and with non-zero variance in the analysed cells of at least one sample.
+    """
+    W = W if isinstance(W, list) else [W]
+    meta = {"exclude_foreign": bool(exclude_foreign)}
+    keep = None
+    if exclude_foreign:
+        if label_arrays is None or targets is None or any(t is None for t in targets):
+            raise typer.BadParameter(
+                "--exclude-foreign requires --label-key and the analysed --labels"
+            )
+        fine_arrays, min_cells, fine_key = fine or (None, 20, None)
+        foreign = foreign_gene_mask(
+            W, label_arrays, targets, threshold, fine_labels=fine_arrays, min_cells=min_cells
+        )
+        keep = ~foreign
+        W = [apply_gene_mask(w, keep) for w in W]
+        meta.update(
+            {
+                "foreign_threshold": float(threshold),
+                "foreign_label_key": fine_key,
+                "foreign_min_cells": int(min_cells),
+                "n_foreign_excluded": int(foreign.sum()),
+            }
+        )
+    included = expressed_gene_mask(W, masks)
+    if keep is not None:
+        included &= keep
+    meta["n_genes_included"] = int(included.sum())
+    return keep, included, meta
+
+
+def _store_gene_columns(var, prefix, included, scale):
+    var[f"{prefix}_gene_included"] = included
+    if scale is not None:
+        var[f"{prefix}_gene_scale"] = np.asarray(scale, dtype=float)
+
+
+def _fine(adatas, key, min_cells):
+    """Fine-state arrays for --exclude-foreign (None -> coarse labels only)."""
+    adatas = adatas if isinstance(adatas, list) else [adatas]
+    arrays = None
+    if key is not None:
+        for a in adatas:
+            _require_obs_key(a, key)
+        arrays = [np.asarray(a.obs[key]) for a in adatas]
+    return arrays, min_cells, key
+
+
+def _masked(W, keep):
+    if keep is None:
+        return W
+    if isinstance(W, list):
+        return [apply_gene_mask(w, keep) for w in W]
+    return apply_gene_mask(W, keep)
+
+
 def _apply_mode_inference(model, automatic, permutations, alpha, seed):
     permutations = int(permutations)
     if automatic and not 0 < float(alpha) < 1:
@@ -193,6 +266,20 @@ def _apply_mode_inference(model, automatic, permutations, alpha, seed):
     if permutations > 0:
         model.permutation_test(permutations, seed=seed)
     metadata = {"automatic": bool(automatic), "permutations": permutations}
+    if hasattr(model, "permutation_exact_"):
+        metadata.update(
+            {
+                "exact": bool(model.permutation_exact_),
+                "n_labellings": int(model.permutation_labellings_),
+                "permutation_draws": int(model.permutation_draws_),
+                "minimum_attainable_pvalue": float(model.minimum_attainable_pvalue_),
+            }
+        )
+        if automatic and model.minimum_attainable_pvalue_ > float(alpha):
+            raise typer.BadParameter(
+                f"Only {model.permutation_labellings_} distinct group labellings exist, so no "
+                f"mode can reach --mode-alpha {alpha:g}; choose fixed --components"
+            )
     if automatic:
         selection = model.select_modes(alpha=alpha)
         metadata.update(selection.summary())
@@ -298,6 +385,11 @@ def programs(
     target_sum: TargetSum = None,
     covariates: Covariates = None,
     permutations: Permutations = 0,
+    scale_exponent: ScaleExponent = None,
+    exclude_foreign: ExcludeForeign = False,
+    foreign_threshold: ForeignThreshold = 0.2,
+    foreign_label_key: ForeignLabelKey = None,
+    foreign_min_cells: ForeignMinCells = 20,
     seed: RandomSeed = 0,
     dtype: Dtype = Dtypes.float64,
     verbose: Verbose = False,
@@ -320,8 +412,18 @@ def programs(
     targets = _parse_csv_labels(adata, subset_labels, label_key) if subset_labels else [None]
     W, coords, cov = get_spatial_from_anndata(adata, layer)
 
+    label_array = np.asarray(adata.obs[label_key]) if exclude_foreign and label_key else None
     for target in targets:
         mask = None if target is None else (adata.obs[label_key] == target).to_numpy()
+        keep, included, gene_meta = _gene_selection(
+            W,
+            None if label_array is None else [label_array],
+            [target],
+            [mask],
+            exclude_foreign,
+            foreign_threshold,
+            _fine(adata, foreign_label_key, foreign_min_cells),
+        )
         local_radius = _radius_from_mask(adata, mask) if radius is None else radius
         labels = None
         if as_value(spot_operator) == "label":
@@ -338,10 +440,14 @@ def programs(
             distance_bins=distance_bins,
             dtype=as_value(dtype),
             verbose=verbose,
-        ).fit(W, coords, fit_components, labels=labels, covariates=cov, masks=mask)
+            scale_exponent=scale_exponent,
+        ).fit(_masked(W, keep), coords, fit_components, labels=labels, covariates=cov, masks=mask)
         inference = _apply_mode_inference(model, automatic, permutations, mode_alpha, seed)
         key = "" if target is None else f"_{str(target).replace(' ', '_')}"
         store_sample_result(adata, model, analysis_id, key)
+        _store_gene_columns(
+            adata.var, f"tanpopo_{analysis_id}{key}", included, getattr(model, "gene_scale_", None)
+        )
         add_metadata(
             adata,
             analysis_id,
@@ -351,6 +457,7 @@ def programs(
                 "conditioned_label": None if target is None else str(target),
                 "geometry_diagnostics": geometry_diagnostics_cfg(model),
                 "mode_inference": inference,
+                "gene_selection": gene_meta,
             },
             variant="default" if target is None else key.lstrip("_"),
             analysis_type="program",
@@ -389,6 +496,11 @@ def shared(
     target_sum: TargetSum = None,
     covariates: Covariates = None,
     permutations: Permutations = 0,
+    scale_exponent: ScaleExponent = None,
+    exclude_foreign: ExcludeForeign = False,
+    foreign_threshold: ForeignThreshold = 0.2,
+    foreign_label_key: ForeignLabelKey = None,
+    foreign_min_cells: ForeignMinCells = 20,
     seed: RandomSeed = 0,
     dtype: Dtype = Dtypes.float64,
     verbose: Verbose = False,
@@ -423,6 +535,15 @@ def shared(
             labels.append(np.asarray(adata.obs[label_key]))
     if as_value(spot_operator) != "label":
         labels = None
+    keep, included, gene_meta = _gene_selection(
+        W,
+        [np.asarray(a.obs[label_key]) for a in adatas] if exclude_foreign and label_key else None,
+        [target],
+        masks,
+        exclude_foreign,
+        foreign_threshold,
+        _fine(adatas, foreign_label_key, foreign_min_cells),
+    )
     if radius is None:
         radius = _radius_from_masks(adatas, masks)
     model = SharedSpatialProgramModel(
@@ -437,11 +558,15 @@ def shared(
         distance_bins=distance_bins,
         dtype=as_value(dtype),
         verbose=verbose,
-    ).fit(W, coords, fit_components, labels=labels, covariates=covs, masks=masks)
+        scale_exponent=scale_exponent,
+    ).fit(_masked(W, keep), coords, fit_components, labels=labels, covariates=covs, masks=masks)
     inference = _apply_mode_inference(model, automatic, permutations, mode_alpha, seed)
 
     key = "" if target is None else f"_{str(target).replace(' ', '_')}"
     combined = store_multi_sample_result(adatas, sample_names, model, analysis_id, key)
+    _store_gene_columns(
+        combined.var, f"tanpopo_{analysis_id}{key}", included, getattr(model, "gene_scale_", None)
+    )
     add_metadata(
         combined,
         analysis_id,
@@ -453,6 +578,7 @@ def shared(
             "conditioned_label": None if target is None else str(target),
             "geometry_diagnostics": geometry_diagnostics_cfg(model, sample_names),
             "mode_inference": inference,
+            "gene_selection": gene_meta,
         },
         variant="default" if target is None else key.lstrip("_"),
         analysis_type="shared_program",
@@ -492,6 +618,11 @@ def differential(
     target_sum: TargetSum = None,
     covariates: Covariates = None,
     permutations: Permutations = 0,
+    scale_exponent: ScaleExponent = None,
+    exclude_foreign: ExcludeForeign = False,
+    foreign_threshold: ForeignThreshold = 0.2,
+    foreign_label_key: ForeignLabelKey = None,
+    foreign_min_cells: ForeignMinCells = 20,
     seed: RandomSeed = 0,
     dtype: Dtype = Dtypes.float64,
     verbose: Verbose = False,
@@ -526,6 +657,15 @@ def differential(
             labels.append(np.asarray(adata.obs[label_key]))
     if as_value(spot_operator) != "label":
         labels = None
+    keep, included, gene_meta = _gene_selection(
+        W,
+        [np.asarray(a.obs[label_key]) for a in adatas] if exclude_foreign and label_key else None,
+        [target],
+        masks,
+        exclude_foreign,
+        foreign_threshold,
+        _fine(adatas, foreign_label_key, foreign_min_cells),
+    )
     if radius is None:
         radius = _radius_from_masks(adatas, masks)
     n_a = len(fnames_a)
@@ -543,10 +683,14 @@ def differential(
         distance_bins=distance_bins,
         dtype=as_value(dtype),
         verbose=verbose,
-    ).fit(W, coords, fit_components, labels=labels, covariates=covs, masks=masks)
+        scale_exponent=scale_exponent,
+    ).fit(_masked(W, keep), coords, fit_components, labels=labels, covariates=covs, masks=masks)
     inference = _apply_mode_inference(model, automatic, permutations, mode_alpha, seed)
     key = "" if target is None else f"_{str(target).replace(' ', '_')}"
     combined = store_multi_sample_result(adatas, sample_names, model, analysis_id, key)
+    _store_gene_columns(
+        combined.var, f"tanpopo_{analysis_id}{key}", included, getattr(model, "gene_scale_", None)
+    )
     add_metadata(
         combined,
         analysis_id,
@@ -561,6 +705,7 @@ def differential(
             "permutations": int(permutations),
             "geometry_diagnostics": geometry_diagnostics_cfg(model, sample_names),
             "mode_inference": inference,
+            "gene_selection": gene_meta,
         },
         variant="default" if target is None else key.lstrip("_"),
         analysis_type="differential_program",
@@ -650,6 +795,9 @@ def decompose_labels(
                 "operator_additivity_error": model.operator_additivity_error(),
                 "geometry_diagnostics": geometry_diagnostics_cfg(model),
                 "component": name,
+                "null_modes_dropped": (
+                    int(getattr(model, "between_null_modes_dropped_", 0)) if name == "between" else 0
+                ),
             },
             variant=name,
             analysis_type="label_decomposition",
@@ -711,6 +859,11 @@ def cross_shared(
     target_sum: TargetSum = None,
     covariates: Covariates = None,
     permutations: Permutations = 0,
+    scale_exponent: ScaleExponent = None,
+    exclude_foreign: ExcludeForeign = False,
+    foreign_threshold: ForeignThreshold = 0.2,
+    foreign_label_key: ForeignLabelKey = None,
+    foreign_min_cells: ForeignMinCells = 20,
     seed: RandomSeed = 0,
     dtype: Dtype = Dtypes.float64,
     verbose: Verbose = False,
@@ -741,6 +894,15 @@ def cross_shared(
     ) = _multisample_cross_inputs(adatas, label_key, target_labels, neighbour_labels, layer)
     radius = _multisample_cross_radius(adatas, target_masks, neighbour_masks, radius)
     fit_components, automatic = _component_plan(n_components, max_components)
+    label_arrays = [np.asarray(a.obs[label_key]) for a in adatas]
+    keep_t, included_t, meta_t = _gene_selection(
+        W, label_arrays, targets, target_masks, exclude_foreign, foreign_threshold,
+        _fine(adatas, foreign_label_key, foreign_min_cells),
+    )
+    keep_n, included_n, meta_n = _gene_selection(
+        W, label_arrays, neighbours, neighbour_masks, exclude_foreign, foreign_threshold,
+        _fine(adatas, foreign_label_key, foreign_min_cells),
+    )
     model = SharedCrossSpatialProgramModel(
         radius,
         objective=as_value(objective),
@@ -752,6 +914,7 @@ def cross_shared(
         distance_bins=distance_bins,
         dtype=as_value(dtype),
         verbose=verbose,
+        scale_exponent=scale_exponent,
     ).fit(
         W,
         coords,
@@ -759,9 +922,23 @@ def cross_shared(
         target_masks=target_masks,
         neighbour_masks=neighbour_masks,
         covariates=covs,
+        target_gene_mask=keep_t,
+        neighbour_gene_mask=keep_n,
     )
     inference = _apply_mode_inference(model, automatic, permutations, mode_alpha, seed)
     combined = store_multi_sample_cross_result(adatas, sample_names, model, analysis_id)
+    _store_gene_columns(
+        combined.var,
+        f"tanpopo_{analysis_id}_target",
+        included_t,
+        getattr(model, "target_gene_scale_", None),
+    )
+    _store_gene_columns(
+        combined.var,
+        f"tanpopo_{analysis_id}_neighbour",
+        included_n,
+        getattr(model, "neighbour_gene_scale_", None),
+    )
     add_metadata(
         combined,
         analysis_id,
@@ -773,6 +950,7 @@ def cross_shared(
             "neighbour_labels": [str(x) for x in neighbours],
             "geometry_diagnostics": geometry_diagnostics_cfg(model, sample_names),
             "mode_inference": inference,
+            "gene_selection": {"target": meta_t, "neighbour": meta_n},
         },
         analysis_type="shared_cross",
     )
@@ -811,6 +989,11 @@ def cross_differential(
     target_sum: TargetSum = None,
     covariates: Covariates = None,
     permutations: Permutations = 0,
+    scale_exponent: ScaleExponent = None,
+    exclude_foreign: ExcludeForeign = False,
+    foreign_threshold: ForeignThreshold = 0.2,
+    foreign_label_key: ForeignLabelKey = None,
+    foreign_min_cells: ForeignMinCells = 20,
     seed: RandomSeed = 0,
     dtype: Dtype = Dtypes.float64,
     verbose: Verbose = False,
@@ -843,6 +1026,15 @@ def cross_differential(
     radius = _multisample_cross_radius(adatas, target_masks, neighbour_masks, radius)
     n_a = len(fnames_a)
     fit_components, automatic = _component_plan(n_components, max_components)
+    label_arrays = [np.asarray(a.obs[label_key]) for a in adatas]
+    keep_t, included_t, meta_t = _gene_selection(
+        W, label_arrays, targets, target_masks, exclude_foreign, foreign_threshold,
+        _fine(adatas, foreign_label_key, foreign_min_cells),
+    )
+    keep_n, included_n, meta_n = _gene_selection(
+        W, label_arrays, neighbours, neighbour_masks, exclude_foreign, foreign_threshold,
+        _fine(adatas, foreign_label_key, foreign_min_cells),
+    )
     model = DifferentialCrossSpatialProgramModel(
         radius,
         positive_samples=range(n_a),
@@ -856,6 +1048,7 @@ def cross_differential(
         distance_bins=distance_bins,
         dtype=as_value(dtype),
         verbose=verbose,
+        scale_exponent=scale_exponent,
     ).fit(
         W,
         coords,
@@ -863,9 +1056,23 @@ def cross_differential(
         target_masks=target_masks,
         neighbour_masks=neighbour_masks,
         covariates=covs,
+        target_gene_mask=keep_t,
+        neighbour_gene_mask=keep_n,
     )
     inference = _apply_mode_inference(model, automatic, permutations, mode_alpha, seed)
     combined = store_multi_sample_cross_result(adatas, sample_names, model, analysis_id)
+    _store_gene_columns(
+        combined.var,
+        f"tanpopo_{analysis_id}_target",
+        included_t,
+        getattr(model, "target_gene_scale_", None),
+    )
+    _store_gene_columns(
+        combined.var,
+        f"tanpopo_{analysis_id}_neighbour",
+        included_n,
+        getattr(model, "neighbour_gene_scale_", None),
+    )
     add_metadata(
         combined,
         analysis_id,
@@ -880,6 +1087,7 @@ def cross_differential(
             "permutations": int(permutations),
             "geometry_diagnostics": geometry_diagnostics_cfg(model, sample_names),
             "mode_inference": inference,
+            "gene_selection": {"target": meta_t, "neighbour": meta_n},
         },
         analysis_type="differential_cross",
     )
@@ -915,6 +1123,11 @@ def cross(
     target_sum: TargetSum = None,
     covariates: Covariates = None,
     permutations: Permutations = 0,
+    scale_exponent: ScaleExponent = None,
+    exclude_foreign: ExcludeForeign = False,
+    foreign_threshold: ForeignThreshold = 0.2,
+    foreign_label_key: ForeignLabelKey = None,
+    foreign_min_cells: ForeignMinCells = 20,
     seed: RandomSeed = 0,
     dtype: Dtype = Dtypes.float64,
     verbose: Verbose = False,
@@ -941,6 +1154,15 @@ def cross(
     if radius is None:
         radius = _radius_from_mask(adata, target_mask | neighbour_mask)
     fit_components, automatic = _component_plan(n_components, max_components)
+    label_arrays = [np.asarray(adata.obs[label_key])]
+    keep_t, included_t, meta_t = _gene_selection(
+        W, label_arrays, targets, [target_mask], exclude_foreign, foreign_threshold,
+        _fine(adata, foreign_label_key, foreign_min_cells),
+    )
+    keep_n, included_n, meta_n = _gene_selection(
+        W, label_arrays, neighbours, [neighbour_mask], exclude_foreign, foreign_threshold,
+        _fine(adata, foreign_label_key, foreign_min_cells),
+    )
     model = CrossSpatialProgramModel(
         radius,
         objective=as_value(objective),
@@ -951,6 +1173,7 @@ def cross(
         distance_bins=distance_bins,
         dtype=as_value(dtype),
         verbose=verbose,
+        scale_exponent=scale_exponent,
     ).fit(
         W,
         coords,
@@ -958,9 +1181,23 @@ def cross(
         target_mask=target_mask,
         neighbour_mask=neighbour_mask,
         covariates=cov,
+        target_gene_mask=keep_t,
+        neighbour_gene_mask=keep_n,
     )
     inference = _apply_mode_inference(model, automatic, permutations, mode_alpha, seed)
     store_cross_result(adata, model, analysis_id)
+    _store_gene_columns(
+        adata.var,
+        f"tanpopo_{analysis_id}_target",
+        included_t,
+        getattr(model, "target_gene_scale_", None),
+    )
+    _store_gene_columns(
+        adata.var,
+        f"tanpopo_{analysis_id}_neighbour",
+        included_n,
+        getattr(model, "neighbour_gene_scale_", None),
+    )
     add_metadata(
         adata,
         analysis_id,
@@ -971,6 +1208,7 @@ def cross(
             "neighbour_labels": [str(x) for x in neighbours],
             "geometry_diagnostics": geometry_diagnostics_cfg(model),
             "mode_inference": inference,
+            "gene_selection": {"target": meta_t, "neighbour": meta_n},
         },
     )
     if output is not None:
@@ -1170,9 +1408,21 @@ def export_result(
     analysis_id: str = typer.Option("spatial", "--analysis-id", "-id"),
     variant: str | None = typer.Option(None, "--variant"),
     side: str | None = typer.Option(None, "--side", help="target or neighbour for cross results"),
+    diagnostics: bool = typer.Option(
+        False,
+        "--diagnostics",
+        help=(
+            "Export one row per mode with interpretation gates (per-sample statistics, "
+            "dominance, leave-one-out range, Moran's I, depth correlation, mirror cosine) "
+            "instead of gene loadings."
+        ),
+    ),
 ):
-    """Export gene loadings from any tanpopo result to CSV."""
+    """Export gene loadings (or per-mode diagnostics) from any tanpopo result to CSV."""
     adata = _read_h5ad(fname)
+    if diagnostics:
+        mode_diagnostics(adata, analysis_id, variant=variant).to_csv(output, index=False)
+        return
     result = load_result(adata, analysis_id, variant=variant)
     if isinstance(result, ProgramResult):
         frame = result.loadings_frame()

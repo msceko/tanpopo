@@ -4,6 +4,7 @@ from dataclasses import dataclass
 from functools import cached_property
 
 import numpy as np
+import pandas as pd
 import scipy.sparse as sp
 
 from tanpopo.covariates import compute_covariates
@@ -438,8 +439,14 @@ def prepare_cross_samples(
     graph_normalisation="symmetric",
     geometry_normalisation="distance",
     distance_bins=10,
+    target_gene_mask=None,
+    neighbour_gene_mask=None,
 ):
-    """Prepare matched target-neighbour data with one shared pair-distance measure."""
+    """Prepare matched target-neighbour data with one shared pair-distance measure.
+
+    ``target_gene_mask``/``neighbour_gene_mask`` (boolean, one per gene) restrict the
+    genes entering each side; excluded genes are zeroed, so they receive zero loadings.
+    """
     W = as_list(W)
     coords = as_list(coords)
     target_masks = as_list(target_masks)
@@ -459,6 +466,15 @@ def prepare_cross_samples(
     neighbour_coords = [item[3] for item in prepared]
     target_ids = [item[4] for item in prepared]
     neighbour_ids = [item[5] for item in prepared]
+    if target_gene_mask is not None or neighbour_gene_mask is not None:
+        prepared = [
+            (
+                apply_gene_mask(item[0], target_gene_mask),
+                apply_gene_mask(item[1], neighbour_gene_mask),
+                *item[2:],
+            )
+            for item in prepared
+        ]
     kernels, diagnostics = cross_covariance_kernels(
         target_coords,
         neighbour_coords,
@@ -555,3 +571,103 @@ def concatenate_samples(samples):
     label_groups = Groups(np.asarray(label_offsets), np.asarray(label_lengths))
     covariates = None if not has_cov else np.vstack(covs)
     return W, K, sample_groups, label_groups, covariates
+
+
+def apply_gene_mask(W, gene_mask):
+    """Zero the columns of excluded genes (``gene_mask`` False) without changing var."""
+    if gene_mask is None:
+        return W
+    gene_mask = np.asarray(gene_mask, dtype=bool)
+    W = sp.csr_matrix(W)
+    if gene_mask.shape != (W.shape[1],):
+        raise ValueError("gene_mask must contain one value per gene")
+    out = (W @ sp.diags(gene_mask.astype(W.dtype), format="csr")).tocsr()
+    out.eliminate_zeros()
+    return out
+
+
+def _label_means(W, labels, min_cells=1):
+    """Per-label mean expression (labels x genes) for labels with at least ``min_cells`` cells."""
+    W = sp.csr_matrix(W)
+    labels = np.asarray(labels)
+    keep = ~pd.isna(labels) if labels.dtype == object else np.ones(len(labels), dtype=bool)
+    values, codes = np.unique(labels[keep].astype(str), return_inverse=True)
+    rows = np.flatnonzero(keep)
+    indicator = sp.csr_matrix(
+        (np.ones(rows.size), (codes, np.arange(rows.size))), shape=(values.size, rows.size)
+    )
+    counts = np.asarray(indicator.sum(axis=1)).ravel()
+    sums = np.asarray((indicator @ W[rows]).todense())
+    big = counts >= max(int(min_cells), 1)
+    return sums[big] / counts[big][:, None], values[big], counts[big]
+
+
+def _averaged_label_means(W, labels, min_cells, rows=None):
+    """Label means averaged over the samples containing the label (equal sample weights)."""
+    totals, counts = {}, {}
+    for i, (w, lab) in enumerate(zip(W, labels)):
+        if rows is not None:
+            idx = np.flatnonzero(rows[i])
+            w, lab = sp.csr_matrix(w)[idx], np.asarray(lab)[idx]
+        means, values, _ = _label_means(w, lab, min_cells)
+        for value, mean in zip(values, means):
+            totals[value] = totals.get(value, 0.0) + mean
+            counts[value] = counts.get(value, 0) + 1
+    return {v: totals[v] / counts[v] for v in totals}
+
+
+def foreign_gene_mask(W, labels, target_labels, threshold=0.2, fine_labels=None, min_cells=20):
+    """Genes that the target cell type carries mainly through contamination.
+
+    A gene is *foreign* when its best target population reaches less than ``threshold``
+    times the best population overall. Populations with fewer than ``min_cells`` cells
+    are ignored.
+
+    - Without ``fine_labels``, the populations are the labels (target labels vs all
+      labels).
+    - With ``fine_labels`` (e.g. Level3), the populations are fine states, split into
+      states of the target cells and states of all other cells. Like is compared with
+      like, so the marker of a minority target state is not diluted by a coarse mean
+      (SPP1 in SPP1+ macrophages is kept). A contaminated niche state is still compared
+      with the true owner state (CD3E in follicle-resident fibroblasts stays foreign).
+
+    Means are taken on the analysed layer. With several biological samples, each
+    population's mean is averaged over the samples that contain it.
+    ``tanpopo-sim``'s ``gene_pool="target_expressed"`` uses the same criterion.
+    """
+    W = as_list(W)
+    labels = as_list(labels)
+    if len(W) != len(labels):
+        raise ValueError("W and labels must contain the same number of samples")
+    targets = {str(x) for x in as_list(target_labels)}
+    if fine_labels is None:
+        coarse = _averaged_label_means(W, labels, min_cells)
+        inside = [coarse[v] for v in coarse if v in targets]
+        everything = list(coarse.values())
+    else:
+        fine_labels = as_list(fine_labels)
+        in_target = [np.isin(np.asarray(lab).astype(str), list(targets)) for lab in labels]
+        inside = list(_averaged_label_means(W, fine_labels, min_cells, rows=in_target).values())
+        outside = _averaged_label_means(W, fine_labels, min_cells, rows=[~m for m in in_target])
+        everything = inside + list(outside.values())
+    if not inside:
+        raise ValueError("No target cells found for foreign-gene exclusion")
+    top = np.vstack(everything).max(axis=0)
+    target_top = np.vstack(inside).max(axis=0)
+    return (top > 0) & (target_top < float(threshold) * top)
+
+
+def expressed_gene_mask(W, masks=None, eps=1e-12):
+    """Genes with non-zero variance in the analysed cells of at least one sample."""
+    W = as_list(W)
+    masks = none_to_list(masks, len(W))
+    expressed = None
+    for w, mask in zip(W, masks):
+        w = sp.csr_matrix(w)
+        if mask is not None:
+            w = w[np.flatnonzero(np.asarray(mask, dtype=bool))]
+        mean = np.asarray(w.mean(axis=0)).ravel()
+        sq = np.asarray(w.multiply(w).mean(axis=0)).ravel()
+        current = (sq - mean**2) > eps
+        expressed = current if expressed is None else (expressed | current)
+    return expressed

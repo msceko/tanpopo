@@ -35,27 +35,35 @@ class ModeSelectionResult:
         }
 
 
-def max_statistic_pvalues(observed, null_maxima):
-    """Family-wise p-values from a maximum-statistic permutation null."""
+def max_statistic_pvalues(observed, null_maxima, exact=False):
+    """Family-wise p-values from a maximum-statistic permutation null.
+
+    ``exact=True`` means ``null_maxima`` enumerates every labelling, the observed one
+    included, so ``p = #(null >= observed) / n``; otherwise the Monte Carlo
+    ``(1 + #) / (B + 1)`` is used.
+    """
     observed = np.asarray(observed, dtype=float)
     null_maxima = np.asarray(null_maxima, dtype=float)
     if null_maxima.ndim != 1:
         raise ValueError("null_maxima must be one-dimensional")
     if null_maxima.size == 0:
         return np.full(observed.shape, np.nan, dtype=float)
-    return (1.0 + np.sum(null_maxima[:, None] >= observed[None, :], axis=0)) / (
-        null_maxima.size + 1.0
-    )
+    # Relative tolerance so that labellings tying with the observed statistic (the
+    # observed labelling itself, or its complement) count despite solver round-off.
+    exceed = np.sum(null_maxima[:, None] >= observed[None, :] * (1.0 - 1e-7), axis=0)
+    if exact:
+        return exceed / float(null_maxima.size)
+    return (1.0 + exceed) / (null_maxima.size + 1.0)
 
 
-def select_modes(observed, null_maxima, alpha=0.05):
+def select_modes(observed, null_maxima, alpha=0.05, exact=False):
     """Select all modes exceeding a max-statistic FWER threshold."""
     observed = np.asarray(observed, dtype=float)
     null_maxima = np.asarray(null_maxima, dtype=float)
     alpha = float(alpha)
     if not 0 < alpha < 1:
         raise ValueError("alpha must lie strictly between zero and one")
-    pvalues = max_statistic_pvalues(observed, null_maxima)
+    pvalues = max_statistic_pvalues(observed, null_maxima, exact=exact)
     selected = int(np.sum(np.isfinite(pvalues) & (pvalues <= alpha)))
     return ModeSelectionResult(observed, null_maxima, pvalues, alpha, selected)
 

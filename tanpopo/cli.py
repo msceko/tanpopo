@@ -191,3 +191,53 @@ Permutations = Annotated[
     ),
 ]
 RandomSeed = Annotated[int, typer.Option("--seed", help="Random seed.")]
+ScaleExponent = Annotated[
+    float | None,
+    typer.Option(
+        "--scale-exponent",
+        min=0.0,
+        max=1.0,
+        help=(
+            "Gene-scaling exponent alpha in [0, 1] for objective=covariance: each gene is "
+            "scaled by its residual expression variance^(-alpha/2) before the spatial "
+            "operator (0 = no scaling, 0.5 = Pareto-type, 1 = gene_standardized). "
+            "Values > 0 up-weight low-abundance genes and also any contaminating genes, so "
+            "combine them with --exclude-foreign for cell-type-restricted analyses."
+        ),
+    ),
+]
+ExcludeForeign = Annotated[
+    bool,
+    typer.Option(
+        "--exclude-foreign",
+        help=(
+            "Exclude genes the analysed cell type carries mainly through segmentation "
+            "spillover: highest mean over the analysed labels < --foreign-threshold x the "
+            "highest mean over all labels. Requires --label-key with --labels (or target/neighbour labels)."
+        ),
+    ),
+]
+ForeignThreshold = Annotated[
+    float,
+    typer.Option(
+        "--foreign-threshold",
+        min=0.0,
+        max=1.0,
+        help="Relative-expression threshold used by --exclude-foreign.",
+    ),
+]
+ForeignLabelKey = Annotated[
+    str | None,
+    typer.Option(
+        "--foreign-label-key",
+        help=(
+            "obs column of fine states (e.g. CellAnnotation.Level3) used by --exclude-foreign: "
+            "a gene is kept if its best fine state among the analysed cells reaches the threshold "
+            "relative to the best fine state elsewhere, so minority-state markers are not diluted."
+        ),
+    ),
+]
+ForeignMinCells = Annotated[
+    int,
+    typer.Option("--foreign-min-cells", min=1, help="Ignore labels/states with fewer cells in --exclude-foreign."),
+]

@@ -19,7 +19,7 @@ def test_release_cli_lists_core_and_utility_commands():
         "cross-shared",
         "cross-differential",
         "decompose-labels",
-        "baseline-pca",
+        "pca",
         "inspect",
         "preprocess",
         "export",

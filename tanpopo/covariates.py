@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import warnings
+
 import numpy as np
 import scipy.sparse as sp
 
@@ -29,6 +31,14 @@ def compute_covariates(adata, covariates, layer=None):
     for covariate in covariates:
         value = getattr(covariate, "value", covariate)
         if value == "log_total_counts":
+            data = X.data if sp.issparse(X) else np.asarray(X).ravel()
+            if data.size and not np.allclose(data[: 100_000], np.round(data[: 100_000])):
+                warnings.warn(
+                    "log_total_counts is computed from a non-integer layer (row sums of "
+                    "log-expression are not library sizes); prefer log_detected_genes or "
+                    "pass the raw-count layer.",
+                    stacklevel=2,
+                )
             columns.append(np.log1p(_row_sum(X)))
         elif value == "log_detected_genes":
             columns.append(np.log1p(_detected(X)))

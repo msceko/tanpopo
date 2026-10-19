@@ -83,7 +83,7 @@ def test_baseline_pca_uses_schema_without_scanpy(tmp_path: Path):
     fitted = runner.invoke(
         app,
         [
-            "baseline-pca",
+            "pca",
             "-i",
             str(input_path),
             "-o",

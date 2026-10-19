@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import itertools
+import math
 from dataclasses import replace
 
 import numpy as np
@@ -15,7 +17,7 @@ from tanpopo.data import (
     prepare_samples,
 )
 from tanpopo.geometry import VALID_GEOMETRY_NORMALISATIONS
-from tanpopo.inference import select_modes
+from tanpopo.inference import max_statistic_pvalues, select_modes
 from tanpopo.operators import (
     BetweenLabelTransform,
     BilinearGeneOperator,
@@ -72,8 +74,145 @@ def _group_contrast_coefficients(n_samples, positive_samples, negative_samples):
 
 def _permuted_group_contrast(rng, n_samples, n_positive):
     positive = rng.choice(n_samples, size=n_positive, replace=False)
+    return _contrast_from_positive(n_samples, positive)
+
+
+def _contrast_from_positive(n_samples, positive):
     negative = np.setdiff1d(np.arange(n_samples), positive, assume_unique=True)
     return _group_contrast_coefficients(n_samples, positive, negative)
+
+
+def _group_labellings(n_samples, n_positive, n_permutations, rng):
+    """Group-A index sets for a sample-label permutation test.
+
+    Returns ``(labellings, exact, n_labellings)``. When at least as many permutations
+    are requested as there are distinct labellings, all ``C(n, n_A)`` labellings
+    (including the observed one) are enumerated and the test is exact.
+    """
+    total = math.comb(int(n_samples), int(n_positive))
+    if int(n_permutations) >= total:
+        labellings = [
+            np.asarray(c, dtype=int)
+            for c in itertools.combinations(range(int(n_samples)), int(n_positive))
+        ]
+        return labellings, True, total
+    labellings = [
+        rng.choice(n_samples, size=n_positive, replace=False) for _ in range(int(n_permutations))
+    ]
+    return labellings, False, total
+
+
+def _record_label_permutation(model, exact, total, used, balanced=False):
+    # Balanced groups: a labelling and its complement negate the contrast, so the |lambda|
+    # and singular-value statistics tie in pairs and the exact floor is 2 / C(n, n_A).
+    model.permutation_exact_ = bool(exact)
+    model.permutation_labellings_ = int(total)
+    model.permutation_draws_ = int(used)
+    floor = (2.0 if balanced else 1.0) / float(total)
+    model.minimum_attainable_pvalue_ = floor if exact else max(1.0 / (used + 1.0), floor)
+
+
+def _resolve_scale_exponent(objective, scale_exponent):
+    """Gene-scaling exponent alpha: genes are scaled by residual variance ** (-alpha / 2).
+
+    ``objective='covariance'`` defaults to alpha = 0 (no scaling) and accepts any alpha in
+    [0, 1]; ``objective='gene_standardized'`` is the alpha = 1 special case.
+    """
+    if objective == "gene_standardized":
+        if scale_exponent is not None and float(scale_exponent) != 1.0:
+            raise ValueError(
+                "objective='gene_standardized' fixes scale_exponent=1; use "
+                "objective='covariance' with scale_exponent in [0, 1] for partial scaling"
+            )
+        return 1.0
+    if scale_exponent is None:
+        return 0.0
+    value = float(scale_exponent)
+    if not 0.0 <= value <= 1.0:
+        raise ValueError("scale_exponent must lie in [0, 1]")
+    if objective == "gain" and value != 0.0:
+        raise ValueError("scale_exponent is not defined for objective='gain'")
+    return value
+
+
+def _depth_correlation(scores, W):
+    """Pearson correlation of each score column with genes detected per cell."""
+    detected = np.asarray((W != 0).sum(axis=1), dtype=float).ravel()
+    scores = np.asarray(scores, dtype=float)
+    if detected.size < 3 or np.std(detected) == 0:
+        return np.full(scores.shape[1], np.nan)
+    d = (detected - detected.mean()) / detected.std()
+    sd = scores.std(axis=0)
+    centred = scores - scores.mean(axis=0, keepdims=True)
+    out = np.full(scores.shape[1], np.nan)
+    ok = sd > 0
+    out[ok] = (d @ centred[:, ok]) / (len(d) * sd[ok])
+    return out
+
+
+def _square_sample_statistics(phi, samples, weights, signs):
+    """Per-sample decomposition of fitted square-mode statistics.
+
+    ``phi`` holds concatenated mode scores in prepared cell order. For each sample s,
+    ``covariance_s = phi_s^T K_s phi_s`` and ``statistic_s = weight_s * covariance_s``
+    (unit pair mass under ``n_spots`` weighting), so that
+    ``sum_s sign_s * statistic_s`` equals the fitted eigenvalue for the covariance
+    objectives. Moran's I uses the sample's own kernel mass.
+    """
+    phi = np.asarray(phi, dtype=float)
+    signs = np.ones(len(samples)) if signs is None else np.asarray(signs, dtype=float)
+    cov, var, moran, depth = [], [], [], []
+    start = 0
+    for sample in samples:
+        stop = start + sample.n_spots
+        block = phi[start:stop]
+        start = stop
+        quad = np.sum(block * (sample.K @ block), axis=0)
+        ss = np.sum(block * block, axis=0)
+        mass = float(sample.K.sum())
+        cov.append(quad)
+        var.append(ss / max(sample.n_spots, 1))
+        with np.errstate(divide="ignore", invalid="ignore"):
+            moran.append(np.where(ss > 0, (sample.n_spots / mass) * quad / ss, np.nan))
+        depth.append(_depth_correlation(block, sample.W))
+    cov = np.vstack(cov)
+    statistic = np.asarray(weights, dtype=float)[:, None] * cov
+    return {
+        "sample_mode_covariance_": cov,
+        "sample_mode_statistic_": statistic,
+        "sample_mode_variance_": np.vstack(var),
+        "sample_mode_moran_": np.vstack(moran),
+        "sample_mode_depth_correlation_": np.vstack(depth),
+        "aggregate_mode_statistic_": signs @ statistic,
+    }
+
+
+SAMPLE_STATISTIC_MATRICES = (
+    "sample_mode_covariance_",
+    "sample_mode_statistic_",
+    "sample_mode_variance_",
+    "sample_mode_moran_",
+    "sample_mode_depth_correlation_",
+    "sample_target_depth_correlation_",
+    "sample_neighbour_depth_correlation_",
+)
+SAMPLE_STATISTIC_VECTORS = (
+    "aggregate_mode_statistic_",
+    "contrast_mode_statistic_",
+    "group_a_mode_statistic_",
+    "group_b_mode_statistic_",
+    "mode_mirror_cosine_",
+    "permutation_pvalues_",
+)
+
+
+def _truncate_statistics(model, n_modes):
+    for name in SAMPLE_STATISTIC_MATRICES:
+        if hasattr(model, name):
+            setattr(model, name, getattr(model, name)[:, :n_modes])
+    for name in SAMPLE_STATISTIC_VECTORS:
+        if hasattr(model, name):
+            setattr(model, name, getattr(model, name)[:n_modes])
 
 
 def _sample_weights(samples, mode):
@@ -245,6 +384,7 @@ class SpatialProgramModel:
         block_size=256,
         dtype=np.float64,
         verbose=False,
+        scale_exponent=None,
     ):
         if objective not in VALID_OBJECTIVES:
             raise ValueError(f"objective must be one of {sorted(VALID_OBJECTIVES)}")
@@ -256,6 +396,7 @@ class SpatialProgramModel:
             raise ValueError("distance_bins must be positive")
         self.radius = float(radius)
         self.objective = objective
+        self.scale_exponent = _resolve_scale_exponent(objective, scale_exponent)
         self.spot_operator = spot_operator
         self.sample_weighting = sample_weighting
         self.expression_rank = int(expression_rank)
@@ -328,8 +469,9 @@ class SpatialProgramModel:
     def _fit_covariance(self, n_components, signs, signed, tol, maxiter):
         Wc, S, _, _, _, weights = self._concatenated_state(signs=signs)
         scale = None
-        if self.objective == "gene_standardized":
-            # Expression standardisation uses positive ordinary residual variance.
+        if self.scale_exponent > 0:
+            # Gene scaling uses positive ordinary residual variance (never spatial
+            # autocovariance): scale_g = variance_g ** (-alpha / 2).
             W_for_scale = Wc.copy().tocsr()
             rowscale = _row_scale(self.samples, weights)
             W_for_scale = sp.diags(rowscale, format="csr") @ W_for_scale
@@ -337,14 +479,18 @@ class SpatialProgramModel:
             variance = gene_expression_variance(
                 W_for_scale, S.projector, block_size=self.block_size, eps=1e-12
             )
-            scale = expression_scale_from_variance(variance)
+            scale = expression_scale_from_variance(variance, exponent=self.scale_exponent)
             self.gene_expression_variance_ = variance
+        # Stored loadings are projection weights scale * v (scores = Y @ loadings); the
+        # raw-space expression pattern of a mode is loadings / scale**2.
+        self.gene_scale_ = scale
 
         op = GeneKernel(Wc, S, gene_scale=scale, dtype=self.dtype)
         vals, solver_vectors = _solve_gene_operator(
             op, n_components, signed=signed, tol=tol, maxiter=maxiter
         )
-        loadings = column_normalize(op.loadings_from_solver_vectors(solver_vectors))
+        raw_loadings = op.loadings_from_solver_vectors(solver_vectors)
+        loadings = column_normalize(raw_loadings)
         phi = S.projector.apply(Wc @ loadings)
 
         self.eigenvalues = vals
@@ -356,6 +502,12 @@ class SpatialProgramModel:
         self.sample_coefficients_ = weights * (
             np.ones(len(weights)) if signs is None else np.asarray(signs, dtype=float)
         )
+        # Scores in the solver's (scaled) units so per-sample statistics sum to lambda.
+        norms = np.linalg.norm(np.asarray(raw_loadings, dtype=float), axis=0)
+        for name, value in _square_sample_statistics(
+            np.asarray(phi) * norms[None, :], self.samples, weights, signs
+        ).items():
+            setattr(self, name, value)
 
     def _prepare_gain_basis(self, n_components, tol):
         """Cache the expression-side basis shared by all spatial permutations."""
@@ -448,6 +600,10 @@ class SpatialProgramModel:
         )
         self.expression_singular_values_ = cache["singular"]
         self.sample_coefficients_ = cache["weights"] * coefficients
+        for name, value in _square_sample_statistics(
+            phi, self.samples, cache["weights"], coefficients
+        ).items():
+            setattr(self, name, value)
 
     def gene_spatial_scores(self):
         return self.gene_spatial_scores_.copy()
@@ -462,8 +618,7 @@ class SpatialProgramModel:
         self.gene_scores = self.gene_scores[:, :n_modes]
         self.eigenvectors = self.eigenvectors[:, :n_modes]
         self.spot_modes = [mode[:, :n_modes] for mode in self.spot_modes]
-        if hasattr(self, "permutation_pvalues_"):
-            self.permutation_pvalues_ = self.permutation_pvalues_[:n_modes]
+        _truncate_statistics(self, n_modes)
         self.selected_modes_ = n_modes
         return self
 
@@ -509,6 +664,7 @@ class SpatialProgramModel:
                 block_size=self.block_size,
                 dtype=self.dtype,
                 verbose=False,
+                scale_exponent=self.scale_exponent if self.objective == "covariance" else None,
             )
             tmp.samples = samples
             tmp._fit_covariance(k, signs=None, signed=False, tol=tol, maxiter=maxiter)
@@ -523,7 +679,12 @@ class SpatialProgramModel:
         if not hasattr(self, "permutation_max_eigenvalues_"):
             raise RuntimeError("Run permutation_test before select_modes")
         observed = getattr(self, "_selection_observed_", self.eigenvalues)
-        selection = select_modes(observed, self.permutation_max_eigenvalues_, alpha=alpha)
+        selection = select_modes(
+            observed,
+            self.permutation_max_eigenvalues_,
+            alpha=alpha,
+            exact=getattr(self, "permutation_exact_", False),
+        )
         self.mode_selection_ = selection
         return selection
 
@@ -562,6 +723,13 @@ class DifferentialSpatialProgramModel(SpatialProgramModel):
         )
         self.contrast_coefficients_ = contrast
         self._observed_signs = np.sign(contrast)
+        self.contrast_mode_statistic_ = np.asarray(self.aggregate_mode_statistic_).copy()
+        self.group_a_mode_statistic_ = np.mean(
+            self.sample_mode_statistic_[self.positive_samples], axis=0
+        )
+        self.group_b_mode_statistic_ = np.mean(
+            self.sample_mode_statistic_[self.negative_samples], axis=0
+        )
         return result
 
     def permutation_test(self, n_permutations=100, seed=0, tol=0, maxiter=None):
@@ -575,9 +743,10 @@ class DifferentialSpatialProgramModel(SpatialProgramModel):
         n = len(self.samples)
         n_positive = len(self.positive_samples)
         k = len(self.eigenvalues)
-        null = np.empty(n_permutations, dtype=float)
-        for b in range(n_permutations):
-            contrast = _permuted_group_contrast(rng, n, n_positive)
+        labellings, exact, total = _group_labellings(n, n_positive, n_permutations, rng)
+        null = np.empty(len(labellings), dtype=float)
+        for b, positive in enumerate(labellings):
+            contrast = _contrast_from_positive(n, positive)
             if self.objective == "gain":
                 values, _ = self._gain_solve(
                     self._gain_basis_,
@@ -602,14 +771,14 @@ class DifferentialSpatialProgramModel(SpatialProgramModel):
                 block_size=self.block_size,
                 dtype=self.dtype,
                 verbose=False,
+                scale_exponent=self.scale_exponent if self.objective == "covariance" else None,
             )
             tmp.samples = self.samples
             tmp._fit_covariance(k, signs=contrast, signed=True, tol=tol, maxiter=maxiter)
             null[b] = np.max(np.abs(tmp.eigenvalues))
         observed = np.abs(self.eigenvalues)
-        pvalues = (1.0 + np.sum(null[:, None] >= observed[None, :], axis=0)) / (
-            n_permutations + 1.0
-        )
+        pvalues = max_statistic_pvalues(observed, null, exact=exact)
+        _record_label_permutation(self, exact, total, len(labellings), balanced=2 * n_positive == n)
         self.permutation_max_abs_eigenvalues_ = null
         self.permutation_max_eigenvalues_ = null
         self._selection_observed_ = observed
@@ -634,6 +803,7 @@ class _CrossSpatialProgramBase:
         block_size=256,
         dtype=np.float64,
         verbose=False,
+        scale_exponent=None,
     ):
         if objective not in VALID_OBJECTIVES:
             raise ValueError(f"objective must be one of {sorted(VALID_OBJECTIVES)}")
@@ -645,6 +815,7 @@ class _CrossSpatialProgramBase:
             raise ValueError("distance_bins must be positive")
         self.radius = float(radius)
         self.objective = objective
+        self.scale_exponent = _resolve_scale_exponent(objective, scale_exponent)
         self.sample_weighting = sample_weighting
         self.expression_rank = int(expression_rank)
         self.gain_ridge = float(gain_ridge)
@@ -689,6 +860,7 @@ class _CrossSpatialProgramBase:
             dtype=self.dtype,
         )
 
+        self._statistic_scale_ = 1.0
         if self.objective == "gain":
             self._fit_gain(
                 W_target,
@@ -721,9 +893,27 @@ class _CrossSpatialProgramBase:
         self.base_sample_weights_ = weights
         self.contrast_coefficients_ = contrast
         self.sample_coefficients_ = weights * contrast
-        self.sample_mode_covariance_ = self._sample_mode_covariance()
+        self.sample_mode_covariance_ = self._sample_mode_covariance() * self._statistic_scale_
         self.sample_mode_statistic_ = weights[:, None] * self.sample_mode_covariance_
         self.aggregate_mode_statistic_ = contrast @ self.sample_mode_statistic_
+        # Same genes on both sides of a pair (|cos| near 1) is the signature of
+        # segmentation spillover or a shared tissue gradient rather than cross-talk.
+        self.mode_mirror_cosine_ = np.sum(
+            column_normalize(self.target_loadings) * column_normalize(self.neighbour_loadings),
+            axis=0,
+        )
+        self.sample_target_depth_correlation_ = np.vstack(
+            [
+                _depth_correlation(modes, sample.W_target)
+                for sample, modes in zip(samples, self.target_modes)
+            ]
+        )
+        self.sample_neighbour_depth_correlation_ = np.vstack(
+            [
+                _depth_correlation(modes, sample.W_neighbour)
+                for sample, modes in zip(samples, self.neighbour_modes)
+            ]
+        )
         return self
 
     def _fit_covariance(
@@ -739,7 +929,7 @@ class _CrossSpatialProgramBase:
         tol,
     ):
         scale_target = scale_neighbour = None
-        if self.objective == "gene_standardized":
+        if self.scale_exponent > 0:
             target_scale = _cross_row_scale(samples, weights, "target")
             neighbour_scale = _cross_row_scale(samples, weights, "neighbour")
             W_target_scaled = sp.diags(target_scale, format="csr") @ W_target
@@ -748,10 +938,14 @@ class _CrossSpatialProgramBase:
             var_neighbour = gene_expression_variance(
                 W_neighbour_scaled, Pu, self.block_size, eps=1e-12
             )
-            scale_target = expression_scale_from_variance(var_target)
-            scale_neighbour = expression_scale_from_variance(var_neighbour)
+            scale_target = expression_scale_from_variance(var_target, exponent=self.scale_exponent)
+            scale_neighbour = expression_scale_from_variance(
+                var_neighbour, exponent=self.scale_exponent
+            )
             self.target_gene_expression_variance_ = var_target
             self.neighbour_gene_expression_variance_ = var_neighbour
+        self.target_gene_scale_ = scale_target
+        self.neighbour_gene_scale_ = scale_neighbour
 
         K_weighted = sp.block_diag(
             [
@@ -778,6 +972,10 @@ class _CrossSpatialProgramBase:
         singular, U, Vt = singular[order], U[:, order], Vt[order]
         target_loadings = U if scale_target is None else scale_target[:, None] * U
         neighbour_loadings = Vt.T if scale_neighbour is None else scale_neighbour[:, None] * Vt.T
+        # Loadings are normalised below; this restores solver units for sample statistics.
+        self._statistic_scale_ = np.linalg.norm(target_loadings, axis=0) * np.linalg.norm(
+            neighbour_loadings, axis=0
+        )
         self.singular_values = singular
         self.target_loadings, self.neighbour_loadings = _orient_cross_pairs(
             target_loadings, neighbour_loadings
@@ -910,21 +1108,7 @@ class _CrossSpatialProgramBase:
         else:
             self.target_modes = self.target_modes[:, :n_modes]
             self.neighbour_modes = self.neighbour_modes[:, :n_modes]
-        for name in (
-            "sample_mode_covariance_",
-            "sample_mode_statistic_",
-        ):
-            if hasattr(self, name):
-                setattr(self, name, getattr(self, name)[:, :n_modes])
-        for name in (
-            "aggregate_mode_statistic_",
-            "contrast_mode_statistic_",
-            "group_a_mode_statistic_",
-            "group_b_mode_statistic_",
-            "permutation_pvalues_",
-        ):
-            if hasattr(self, name):
-                setattr(self, name, getattr(self, name)[:n_modes])
+        _truncate_statistics(self, n_modes)
         self.selected_modes_ = n_modes
         return self
 
@@ -962,6 +1146,7 @@ class _CrossSpatialProgramBase:
                 block_size=self.block_size,
                 dtype=self.dtype,
                 verbose=False,
+                scale_exponent=self.scale_exponent if self.objective == "covariance" else None,
             )
             tmp._fit_prepared(samples, k, tol=tol)
             null[b] = float(tmp.singular_values[0])
@@ -974,7 +1159,10 @@ class _CrossSpatialProgramBase:
         if not hasattr(self, "permutation_max_singular_values_"):
             raise RuntimeError("Run permutation_test before select_modes")
         selection = select_modes(
-            self.singular_values, self.permutation_max_singular_values_, alpha=alpha
+            self.singular_values,
+            self.permutation_max_singular_values_,
+            alpha=alpha,
+            exact=getattr(self, "permutation_exact_", False),
         )
         self.mode_selection_ = selection
         return selection
@@ -1003,6 +1191,8 @@ class SharedCrossSpatialProgramModel(_CrossSpatialProgramBase):
         neighbour_masks,
         covariates=None,
         tol=0,
+        target_gene_mask=None,
+        neighbour_gene_mask=None,
     ):
         with timed("Preparing cross samples", self.verbose):
             samples = prepare_cross_samples(
@@ -1012,6 +1202,8 @@ class SharedCrossSpatialProgramModel(_CrossSpatialProgramBase):
                 target_masks,
                 neighbour_masks,
                 covariates=covariates,
+                target_gene_mask=target_gene_mask,
+                neighbour_gene_mask=neighbour_gene_mask,
                 dtype=self.dtype,
                 graph_normalisation=self.graph_normalisation,
                 geometry_normalisation=self.geometry_normalisation,
@@ -1053,6 +1245,8 @@ class DifferentialCrossSpatialProgramModel(_CrossSpatialProgramBase):
         neighbour_masks,
         covariates=None,
         tol=0,
+        target_gene_mask=None,
+        neighbour_gene_mask=None,
     ):
         with timed("Preparing differential cross samples", self.verbose):
             samples = prepare_cross_samples(
@@ -1062,6 +1256,8 @@ class DifferentialCrossSpatialProgramModel(_CrossSpatialProgramBase):
                 target_masks,
                 neighbour_masks,
                 covariates=covariates,
+                target_gene_mask=target_gene_mask,
+                neighbour_gene_mask=neighbour_gene_mask,
                 dtype=self.dtype,
                 graph_normalisation=self.graph_normalisation,
                 geometry_normalisation=self.geometry_normalisation,
@@ -1092,9 +1288,10 @@ class DifferentialCrossSpatialProgramModel(_CrossSpatialProgramBase):
         n = len(self.samples)
         n_positive = len(self.positive_samples)
         k = len(self.singular_values)
-        null = np.empty(n_permutations, dtype=float)
-        for b in range(n_permutations):
-            contrast = _permuted_group_contrast(rng, n, n_positive)
+        labellings, exact, total = _group_labellings(n, n_positive, n_permutations, rng)
+        null = np.empty(len(labellings), dtype=float)
+        for b, positive in enumerate(labellings):
+            contrast = _contrast_from_positive(n, positive)
             if self.objective == "gain":
                 _, singular, _ = self._cross_gain_solve(
                     self._cross_gain_basis_,
@@ -1117,13 +1314,13 @@ class DifferentialCrossSpatialProgramModel(_CrossSpatialProgramBase):
                 block_size=self.block_size,
                 dtype=self.dtype,
                 verbose=False,
+                scale_exponent=self.scale_exponent if self.objective == "covariance" else None,
             )
             tmp._fit_prepared(self.samples, k, tol=tol, contrast=contrast)
             null[b] = np.max(tmp.singular_values)
         observed = np.asarray(self.singular_values)
-        pvalues = (1.0 + np.sum(null[:, None] >= observed[None, :], axis=0)) / (
-            n_permutations + 1.0
-        )
+        pvalues = max_statistic_pvalues(observed, null, exact=exact)
+        _record_label_permutation(self, exact, total, len(labellings), balanced=2 * n_positive == n)
         self.permutation_max_singular_values_ = null
         self.permutation_pvalues_ = pvalues
         return pvalues
@@ -1145,6 +1342,8 @@ class CrossSpatialProgramModel(_CrossSpatialProgramBase):
         neighbour_mask,
         covariates=None,
         tol=0,
+        target_gene_mask=None,
+        neighbour_gene_mask=None,
     ):
         with timed("Preparing cross sample", self.verbose):
             samples = prepare_cross_samples(
@@ -1154,6 +1353,8 @@ class CrossSpatialProgramModel(_CrossSpatialProgramBase):
                 [target_mask],
                 [neighbour_mask],
                 covariates=None if covariates is None else [covariates],
+                target_gene_mask=target_gene_mask,
+                neighbour_gene_mask=neighbour_gene_mask,
                 dtype=self.dtype,
                 graph_normalisation=self.graph_normalisation,
                 geometry_normalisation=self.geometry_normalisation,
@@ -1257,6 +1458,14 @@ class LabelDecompositionModel:
             vals, vecs = _solve_gene_operator(
                 op, n_components, signed=signed, tol=tol, maxiter=maxiter
             )
+            if name == "between":
+                # rank(B^T A B) <= n_labels - 1: modes beyond that are numerical null and
+                # their loadings are arbitrary, so they are not reported.
+                keep = min(len(vals), max(sample.labels_groups.n_groups - 1, 0))
+                scale = np.max(np.abs(vals)) if len(vals) else 0.0
+                keep = int(np.sum(np.abs(vals[:keep]) > 1e-10 * max(scale, 1e-300)))
+                self.between_null_modes_dropped_ = int(len(vals) - keep)
+                vals, vecs = vals[:keep], vecs[:, :keep]
             loadings = column_normalize(vecs)
             transform = {
                 "total": total_t,

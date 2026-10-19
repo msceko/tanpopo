@@ -90,9 +90,18 @@ def gene_spatial_covariance_diag(W, S, block_size=256):
     return diag
 
 
-def expression_scale_from_variance(variance, eps=1e-12):
+def expression_scale_from_variance(variance, eps=1e-12, exponent=1.0):
+    """Per-gene scale ``variance ** (-exponent / 2)``.
+
+    ``exponent=1`` is full standardisation (``gene_standardized``); ``0.5`` is
+    Pareto-type scaling. Genes with no residual variance in the analysed cells carry
+    no information and receive scale 0 rather than an ``eps``-driven blow-up.
+    """
     variance = np.asarray(variance, dtype=float)
-    return np.maximum(variance, eps) ** -0.5
+    scale = np.zeros_like(variance)
+    keep = variance > eps
+    scale[keep] = variance[keep] ** (-0.5 * float(exponent))
+    return scale
 
 
 class GeneKernel:

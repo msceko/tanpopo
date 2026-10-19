@@ -86,6 +86,42 @@ the primary Tanpopo estimand and the recommended default.
 Scales genes by residual expression variance before solving the covariance problem. This
 can be useful when high-variance genes otherwise dominate the spectrum.
 
+### Gene-scaling exponent (`--scale-exponent`)
+
+`covariance` and `gene_standardized` are the end points of one family: each gene is scaled
+by `residual_variance^(-alpha/2)` before the spatial operator, so `alpha = 0` is
+`covariance` and `alpha = 1` is `gene_standardized`. `--scale-exponent 0.5` gives a
+Pareto-type compromise that lifts low-abundance regulators (transcription factors,
+receptors) without letting the noisiest genes dominate. The scaling uses expression
+variance, never spatial autocovariance, and permutation nulls are refitted with the same
+exponent. Positive exponents also up-weight low-level contaminating transcripts, so in
+cell-type-restricted analyses combine them with `--exclude-foreign`.
+
+With `alpha > 0` the stored gene loadings are projection weights (`spot scores = Y @
+loadings`) and the per-gene scale is stored in `var["tanpopo_<id>_gene_scale"]`. The
+raw-space expression pattern of a mode is `loadings / scale**2`; `tanpopo-sim
+evaluate-subspace` uses this column to compare patterns with the injected truth.
+
+### Excluding segmentation spillover (`--exclude-foreign`)
+
+With `--label-key` and `--labels` (or `--target-labels` / `--neighbour-labels` for cross
+workflows), `--exclude-foreign` drops genes whose best analysed population has a mean below
+`--foreign-threshold` (default 0.2) times the best population overall. Populations with
+fewer than `--foreign-min-cells` (default 20) cells are ignored.
+
+Give fine states with `--foreign-label-key` (for example `CellAnnotation.Level3`); this is
+recommended. The fine states of the analysed cells are then compared with the fine states
+of all other cells. Coarse label means dilute minority-state markers, so without fine
+states SPP1 is excluded from macrophages because Level0 "Macrophages" averages over all
+macrophage states. A contaminated niche state is still compared with the gene's true
+owner state, so CD3E in follicle-resident fibroblasts stays excluded. Multi-sample
+workflows average per-label means over the samples that contain the label. Excluded genes
+receive zero loadings; the choice is recorded per analysis in
+`var["tanpopo_<id>_gene_included"]` (`_target_gene_included` / `_neighbour_gene_included`
+for cross results) and in the analysis metadata under `gene_selection`. The `tanpopo_sim`
+`target_expressed` gene pool uses the identical criterion, and its `evaluate-subspace`
+reads these columns to report attainable recovery.
+
 ### `gain`
 
 Solves the generalized spatial-gain problem
@@ -144,7 +180,11 @@ tanpopo differential \
 The signed operator is the weighted group-A minus group-B spatial covariance. Positive
 eigenvalues correspond to stronger covariance in group A and negative eigenvalues to
 group B. Sample-label permutations use the maximum absolute eigenvalue for family-wise
-mode inference.
+mode inference. When `--permutations` is at least the number of distinct group labellings,
+all labellings are enumerated exactly (including the observed one) and
+`p = #(null >= observed) / n_labellings`; the stored `minimum_attainable_pvalue` shows the
+resolution the design allows (e.g. 4 vs 2 samples gives 1/15; with equal group sizes a
+labelling and its complement tie, so 3 vs 3 gives 2/20).
 
 ### Cross programs
 
@@ -223,7 +263,8 @@ The null statistic follows the fitted model:
 Automatic selection can return zero modes. This is intentional: a dataset with no
 supported spatial structure should not be forced to return a program. For the `gain`
 objective, the projected expression basis is cached and reused across permutations; only
-the low-dimensional spatial numerator is recomputed.
+the low-dimensional spatial numerator is recomputed. Automatic selection refuses a design
+whose smallest attainable p-value exceeds `--mode-alpha`.
 
 ## Spatial-information diagnostics
 
@@ -265,7 +306,8 @@ physical interpretation and robustness.
 `decompose-labels` exactly decomposes sample-centred covariance into between-label,
 within-label and coupling operators. It is intended as a diagnostic for asking whether a
 spatial signal is explained mostly by cell-type organization or by within-cell-type
-expression structure.
+expression structure. The between-label operator has rank at most `n_labels - 1`; numerically
+null between-label modes are dropped and counted in `null_modes_dropped`.
 
 ```bash
 tanpopo decompose-labels \
@@ -276,7 +318,7 @@ tanpopo decompose-labels \
 
 ### PCA baseline
 
-`baseline-pca` stores an ordinary PCA result using the same schema as Tanpopo program
+`pca` stores an ordinary PCA result using the same schema as Tanpopo program
 results, so downstream comparison utilities can use it directly.
 
 ## Result schema
@@ -338,6 +380,18 @@ tanpopo export -i result.h5ad -o loadings.csv --analysis-id spatial
 ```
 
 For cross results add `--side target` or `--side neighbour`.
+
+`--diagnostics` writes one row per mode instead of loadings: the value and a near-degenerate
+flag, p-value and minimum attainable p-value, per-sample statistics, single-sample dominance,
+leave-one-sample-out contrast range and sign flips (differential), the driving group and
+`+u/+v` pairing (cross-differential), per-sample Moran's I, correlation with genes detected
+per cell (a depth axis), and for cross modes the mirror cosine `cos(u_k, v_k)` (values near 1
+mean the same genes on both sides, typical of segmentation spillover). Per-sample statistics
+sum to the fitted value: `sum_s sign_s * statistic_s = lambda`.
+
+```bash
+tanpopo export -i differential.h5ad -o modes.csv --analysis-id differential --diagnostics
+```
 
 ### Compare programs
 

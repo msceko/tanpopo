@@ -71,6 +71,7 @@ def model_cfg(model):
     keys = (
         "radius",
         "objective",
+        "scale_exponent",
         "spot_operator",
         "sample_weighting",
         "expression_rank",
@@ -105,6 +106,35 @@ def add_metadata(
     return record
 
 
+MODE_STATISTICS = (
+    ("sample_mode_covariance_", "sample_mode_covariance"),
+    ("sample_mode_statistic_", "sample_mode_statistic"),
+    ("sample_mode_variance_", "sample_mode_variance"),
+    ("sample_mode_moran_", "sample_mode_moran"),
+    ("sample_mode_depth_correlation_", "sample_mode_depth_correlation"),
+    ("sample_target_depth_correlation_", "sample_target_depth_correlation"),
+    ("sample_neighbour_depth_correlation_", "sample_neighbour_depth_correlation"),
+    ("mode_mirror_cosine_", "mode_mirror_cosine"),
+    ("aggregate_mode_statistic_", "aggregate_mode_statistic"),
+    ("contrast_mode_statistic_", "contrast_mode_statistic"),
+    ("group_a_mode_statistic_", "group_a_mode_statistic"),
+    ("group_b_mode_statistic_", "group_b_mode_statistic"),
+)
+
+
+def store_mode_statistics(record, model, variant="default"):
+    """Copy per-sample/per-mode interpretation statistics into result metadata."""
+    metadata = record.setdefault("result_metadata", {}).setdefault(str(variant), {})
+    for attr, key in MODE_STATISTICS:
+        if hasattr(model, attr):
+            metadata[key] = np.asarray(getattr(model, attr))
+    if hasattr(model, "sample_coefficients_"):
+        metadata["sample_coefficients"] = np.asarray(model.sample_coefficients_)
+    if hasattr(model, "contrast_coefficients_"):
+        metadata["contrast_coefficients"] = np.asarray(model.contrast_coefficients_)
+    return metadata
+
+
 def full_mode(mode, obs_idx, n_obs):
     out = np.full((n_obs, mode.shape[1]), np.nan, dtype=float)
     out[np.asarray(obs_idx, dtype=int)] = mode
@@ -137,7 +167,7 @@ def store_sample_result(adata, model, analysis_id, key="", sample_index=0):
     adata.varm[loadings_key] = model.gene_loadings
     adata.varm[scores_key] = model.gene_scores
     _store_gene_spatial_covariance(adata, prefix, model)
-    register_program_result(
+    record = register_program_result(
         adata,
         analysis_id,
         loadings_key=loadings_key,
@@ -148,6 +178,7 @@ def store_sample_result(adata, model, analysis_id, key="", sample_index=0):
         variant=variant,
         analysis_type="program",
     )
+    store_mode_statistics(record, model, variant)
 
 
 def concat_adata_samples(adatas, sample_names):
@@ -190,9 +221,7 @@ def store_multi_sample_result(adatas, sample_names, model, analysis_id, key=""):
         variant=variant,
         analysis_type="program",
     )
-    record.setdefault("result_metadata", {}).setdefault(variant, {})["sample_coefficients"] = (
-        np.asarray(model.sample_coefficients_)
-    )
+    store_mode_statistics(record, model, variant)
     return combined
 
 
@@ -222,22 +251,9 @@ def store_multi_sample_cross_result(adatas, sample_names, model, analysis_id):
         singular_values=model.singular_values,
         analysis_type="cross",
     )
-    metadata = record.setdefault("result_metadata", {}).setdefault("default", {})
-    metadata["sample_coefficients"] = np.asarray(model.sample_coefficients_)
+    metadata = store_mode_statistics(record, model, "default")
     if hasattr(model, "base_sample_weights_"):
         metadata["base_sample_weights"] = np.asarray(model.base_sample_weights_)
-    if hasattr(model, "contrast_coefficients_"):
-        metadata["contrast_coefficients"] = np.asarray(model.contrast_coefficients_)
-    metadata["sample_mode_covariance"] = np.asarray(model.sample_mode_covariance_)
-    for attr, key in (
-        ("sample_mode_statistic_", "sample_mode_statistic"),
-        ("aggregate_mode_statistic_", "aggregate_mode_statistic"),
-        ("contrast_mode_statistic_", "contrast_mode_statistic"),
-        ("group_a_mode_statistic_", "group_a_mode_statistic"),
-        ("group_b_mode_statistic_", "group_b_mode_statistic"),
-    ):
-        if hasattr(model, attr):
-            metadata[key] = np.asarray(getattr(model, attr))
     return combined
 
 
@@ -251,7 +267,7 @@ def store_cross_result(adata, model, analysis_id):
     adata.obsm[f"{prefix}_neighbour_modes"] = neighbour
     adata.varm[f"{prefix}_target_loadings"] = model.target_loadings
     adata.varm[f"{prefix}_neighbour_loadings"] = model.neighbour_loadings
-    register_cross_result(
+    record = register_cross_result(
         adata,
         analysis_id=analysis_id,
         target_loadings_key=f"{prefix}_target_loadings",
@@ -261,3 +277,4 @@ def store_cross_result(adata, model, analysis_id):
         singular_values=model.singular_values,
         analysis_type="cross",
     )
+    store_mode_statistics(record, model, "default")

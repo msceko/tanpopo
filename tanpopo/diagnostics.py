@@ -146,3 +146,130 @@ def spatial_information_curve_from_arrays(X, coords, radii, **kwargs):
         spatial_information_from_arrays(X, coords, radius=radius, **kwargs) for radius in radii
     )
     return SpatialInformationCurveResult(results)
+
+
+def _metadata_array(metadata, key):
+    value = metadata.get(key)
+    return None if value is None else np.asarray(value, dtype=float)
+
+
+def _names(metadata, key):
+    value = metadata.get(key)
+    if value is None:
+        return None
+    return [str(x) for x in np.asarray(value).tolist()]
+
+
+def mode_diagnostics(adata, analysis_id, variant=None):
+    """One row per fitted mode with the gates used to interpret it.
+
+    Columns (present when the underlying statistics were stored):
+
+    - ``value``, ``near_degenerate_next``: the mode's eigen/singular value and whether
+      it is within 5% of the next one (modes then rotate into each other);
+    - ``pvalue``, ``minimum_attainable_pvalue``, ``exact_permutation``;
+    - ``stat[<sample>]``: per-sample statistic (unit pair mass under ``n_spots``);
+    - ``dominance``: largest single-sample share of the driving statistic;
+    - differential only: ``group_a_statistic``, ``group_b_statistic``, ``driver``,
+      ``loo_min``/``loo_max``/``loo_sign_flips`` (leave-one-sample-out contrast);
+    - cross only: ``pairing_in_driver`` (+u with +v or +u with -v) and
+      ``mirror_cosine`` (same genes on both sides suggests spillover);
+    - ``moran_mean``/``moran_min`` and ``depth_corr_mean``/``depth_corr_max_abs``.
+    """
+    import pandas as pd
+
+    from tanpopo.results import load_result
+
+    result = load_result(adata, analysis_id, variant=variant)
+    record = adata.uns["tanpopo"][str(analysis_id)]
+    variant_name = getattr(result, "variant", "default")
+    metadata = record.get("result_metadata", {}).get(str(variant_name), {})
+    values = np.asarray(result.values, dtype=float)
+    k = len(values)
+    is_cross = not hasattr(result, "gene_loadings")
+    frame = pd.DataFrame({"mode": np.arange(k), "value": values})
+    abs_values = np.abs(values)
+    ratio = np.full(k, np.inf)
+    ratio[:-1] = abs_values[:-1] / np.maximum(abs_values[1:], 1e-300)
+    frame["near_degenerate_next"] = ratio < 1.05
+
+    inference = metadata.get("mode_inference", {}) or {}
+    if inference.get("pvalues") is not None:
+        frame["pvalue"] = np.asarray(inference["pvalues"], dtype=float)[:k]
+    for key in ("minimum_attainable_pvalue", "exact", "n_labellings"):
+        if key in inference:
+            frame["exact_permutation" if key == "exact" else key] = inference[key]
+
+    statistic = _metadata_array(metadata, "sample_mode_statistic")
+    names = _names(metadata, "sample_names")
+    group_a = _names(metadata, "group_a")
+    group_b = _names(metadata, "group_b")
+    if statistic is not None:
+        statistic = statistic[:, :k]
+        if names is None or len(names) != statistic.shape[0]:
+            names = [f"sample_{i}" for i in range(statistic.shape[0])]
+        for i, name in enumerate(names):
+            frame[f"stat[{name}]"] = statistic[i]
+        if group_a and group_b:
+            ia = [names.index(x) for x in group_a]
+            ib = [names.index(x) for x in group_b]
+            mean_a = statistic[ia].mean(axis=0)
+            mean_b = statistic[ib].mean(axis=0)
+            frame["group_a_statistic"] = mean_a
+            frame["group_b_statistic"] = mean_b
+            if is_cross:
+                driver_is_a = np.abs(mean_a) >= np.abs(mean_b)
+                contrast = mean_a - mean_b
+            else:
+                driver_is_a = values >= 0
+                contrast = values
+            frame["driver"] = np.where(driver_is_a, "A", "B")
+            if is_cross:
+                driver_stat = np.where(driver_is_a, mean_a, mean_b)
+                frame["pairing_in_driver"] = np.where(driver_stat >= 0, "+u with +v", "+u with -v")
+            dom = np.full(k, np.nan)
+            loo_min = np.full(k, np.nan)
+            loo_max = np.full(k, np.nan)
+            flips = np.zeros(k, dtype=int)
+            for j in range(k):
+                rows = ia if driver_is_a[j] else ib
+                share = np.abs(statistic[rows, j])
+                dom[j] = share.max() / share.sum() if share.sum() > 0 else np.nan
+                loo = []
+                for drop in ia + ib:
+                    a = [i for i in ia if i != drop]
+                    b = [i for i in ib if i != drop]
+                    if a and b:
+                        loo.append(statistic[a, j].mean() - statistic[b, j].mean())
+                loo = np.asarray(loo)
+                if loo.size:
+                    loo_min[j], loo_max[j] = loo.min(), loo.max()
+                    flips[j] = int(np.sum(np.sign(loo) != np.sign(contrast[j])))
+            frame["dominance"] = dom
+            frame["loo_min"] = loo_min
+            frame["loo_max"] = loo_max
+            frame["loo_sign_flips"] = flips
+        elif statistic.shape[0] > 1:
+            share = np.abs(statistic)
+            frame["dominance"] = share.max(axis=0) / np.maximum(share.sum(axis=0), 1e-300)
+
+    for key, label in (
+        ("sample_mode_moran", "moran"),
+        ("sample_mode_depth_correlation", "depth_corr"),
+        ("sample_target_depth_correlation", "target_depth_corr"),
+        ("sample_neighbour_depth_correlation", "neighbour_depth_corr"),
+    ):
+        array = _metadata_array(metadata, key)
+        if array is None:
+            continue
+        array = array[:, :k]
+        if label == "moran":
+            frame["moran_mean"] = np.nanmean(array, axis=0)
+            frame["moran_min"] = np.nanmin(array, axis=0)
+        else:
+            frame[f"{label}_mean"] = np.nanmean(array, axis=0)
+            frame[f"{label}_max_abs"] = np.nanmax(np.abs(array), axis=0)
+    mirror = _metadata_array(metadata, "mode_mirror_cosine")
+    if mirror is not None:
+        frame["mirror_cosine"] = mirror[:k]
+    return frame
