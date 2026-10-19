@@ -93,8 +93,7 @@ by `residual_variance^(-alpha/2)` before the spatial operator, so `alpha = 0` is
 `covariance` and `alpha = 1` is `gene_standardized`. `--scale-exponent 0.5` gives a
 Pareto-type compromise that lifts low-abundance regulators (transcription factors,
 receptors) without letting the noisiest genes dominate. The scaling uses expression
-variance, never spatial autocovariance, and permutation nulls are refitted with the same
-exponent. Positive exponents also up-weight low-level contaminating transcripts, so in
+variance, never spatial autocovariance, and permutation nulls use the same gene scaling. Positive exponents also up-weight low-level contaminating transcripts, so in
 cell-type-restricted analyses combine them with `--exclude-foreign`.
 
 With `alpha > 0` the stored gene loadings are projection weights (`spot scores = Y @
@@ -481,6 +480,22 @@ Related public models are:
 - `DifferentialCrossSpatialProgramModel`
 - `LabelDecompositionModel`
 
+Differential inference on the operator cache:
+
+```python
+from tanpopo import DifferentialSpatialProgramModel
+
+model = DifferentialSpatialProgramModel(
+    20,
+    positive_samples=[0, 1, 2],
+    negative_samples=[3, 4, 5],
+    blocks=["P1", "P1", "P2", "P3", "P4", "P5"],  # sections 0 and 1 are one patient
+).fit(Ws, coords, 10, covariates=depths)
+model.permutation_test(1000)              # max-|eigenvalue| FWER p-values
+model.sequential_test(1000, alpha=0.05)   # deflation p-values
+model.heldout_test(1000)                  # dict: statistic, pvalues, adjusted_pvalues, coverage
+```
+
 ## Geometry diagnostics
 
 Stored diagnostics include pair mass, weighted distance quantiles, degree variation and
@@ -494,7 +509,7 @@ so classical observation-window edge corrections are not applied.
 ## Development
 
 ```bash
-pytest -q
+ruff check . && pytest -q tests
 ```
 
 The tests cover square and bipartite geometry normalisation, differential and shared
