@@ -60,6 +60,7 @@ from tanpopo.cli import (
     SaveOperators,
     ScaleExponent,
     Sequential,
+    SequentialStop,
     SpotOperator,
     SpotOperatorTypes,
     Strata,
@@ -270,6 +271,7 @@ def _apply_mode_inference(
     sequential=False,
     heldout_permutations=0,
     heldout_basis_rank=50,
+    sequential_stop=True,
 ):
     permutations = int(permutations)
     if automatic and not 0 < float(alpha) < 1:
@@ -312,7 +314,11 @@ def _apply_mode_inference(
     if sequential:
         with timed("Sequential test", verbose):
             metadata["sequential_pvalues"] = np.asarray(
-                model.sequential_test(permutations, seed=seed, alpha=float(alpha) if automatic else None)
+                model.sequential_test(
+                    permutations,
+                    seed=seed,
+                    alpha=float(alpha) if automatic or sequential_stop else None,
+                )
             )
     if automatic:
         selection = model.select_modes(alpha=alpha, sequential=sequential)
@@ -686,6 +692,7 @@ def differential(
     blocks: Blocks = None,
     strata: Strata = None,
     sequential: Sequential = False,
+    sequential_stop: SequentialStop = True,
     heldout_permutations: HeldoutPermutations = 0,
     heldout_basis_rank: HeldoutBasisRank = 50,
     save_operators: SaveOperators = False,
@@ -770,6 +777,7 @@ def differential(
         sequential=sequential,
         heldout_permutations=heldout_permutations,
         heldout_basis_rank=heldout_basis_rank,
+        sequential_stop=sequential_stop,
     )
     key = "" if target is None else f"_{str(target).replace(' ', '_')}"
     combined = store_multi_sample_result(adatas, sample_names, model, analysis_id, key)
@@ -1079,6 +1087,7 @@ def cross_differential(
     blocks: Blocks = None,
     strata: Strata = None,
     sequential: Sequential = False,
+    sequential_stop: SequentialStop = True,
     heldout_permutations: HeldoutPermutations = 0,
     heldout_basis_rank: HeldoutBasisRank = 50,
     save_operators: SaveOperators = False,
@@ -1166,6 +1175,7 @@ def cross_differential(
         sequential=sequential,
         heldout_permutations=heldout_permutations,
         heldout_basis_rank=heldout_basis_rank,
+        sequential_stop=sequential_stop,
     )
     combined = store_multi_sample_cross_result(adatas, sample_names, model, analysis_id)
     contrast = _contrast_extra(model, save_operators)
@@ -1518,6 +1528,8 @@ def infer_result(
     variant: str | None = typer.Option(None, "--variant"),
     permutations: Permutations = 1000,
     sequential: Sequential = False,
+    sequential_stop: SequentialStop = True,
+    mode_alpha: ModeAlpha = 0.05,
     heldout_permutations: HeldoutPermutations = 0,
     heldout_basis_rank: HeldoutBasisRank = 50,
     seed: RandomSeed = 0,
@@ -1551,7 +1563,10 @@ def infer_result(
         "recomputed_from_operators": True,
     }
     if sequential:
-        record["sequential_pvalues"] = inference.sequential_test(values, left, right, permutations, seed)[0]
+        stop = float(mode_alpha) if sequential_stop else None
+        record["sequential_pvalues"] = inference.sequential_test(
+            values, left, right, permutations, seed, alpha=stop
+        )[0]
     if heldout_permutations > 0:
         record["heldout"] = inference.heldout_test(
             len(values), heldout_permutations, seed, heldout_basis_rank, left, None if inference.square else right

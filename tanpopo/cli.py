@@ -268,6 +268,16 @@ Sequential = Annotated[
         ),
     ),
 ]
+SequentialStop = Annotated[
+    bool,
+    typer.Option(
+        "--sequential-stop/--no-sequential-stop",
+        help=(
+            "Stop the sequential test at the first mode with p > --mode-alpha. Later "
+            "p-values cannot pass (they are non-decreasing) and are reported as NaN."
+        ),
+    ),
+]
 HeldoutPermutations = Annotated[
     int,
     typer.Option(

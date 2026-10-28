@@ -124,6 +124,9 @@ def preprocess_anndata(
     )
     if covariates:
         compute_covariates(adata, covariates, layer)
+    else:
+        # Covariates stored by an earlier fit of the same file must not be reused silently.
+        adata.obsm.pop("tanpopo_covariates", None)
     transform_anndata(adata, target_sum, transform, layer)
 
 
@@ -146,6 +149,8 @@ def preprocess_anndata_shared_genes(adata_list, **kwargs):
         adata_list[i] = adata[:, genes].copy()
         if kwargs.get("covariates"):
             compute_covariates(adata_list[i], kwargs["covariates"], kwargs.get("layer"))
+        else:
+            adata_list[i].obsm.pop("tanpopo_covariates", None)
         transform_anndata(
             adata_list[i], kwargs.get("target_sum"), kwargs.get("transform"), kwargs.get("layer")
         )

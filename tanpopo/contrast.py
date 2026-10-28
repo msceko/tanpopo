@@ -18,7 +18,7 @@ import math
 import numpy as np
 import pandas as pd
 from scipy.linalg import eigh, svd
-from scipy.sparse.linalg import LinearOperator, eigsh, svds
+from scipy.sparse.linalg import ArpackNoConvergence, LinearOperator, eigsh, svds
 
 from tanpopo.cache import OperatorCache
 
@@ -145,24 +145,30 @@ def top_square_modes(G, k, signed=True):
     """Leading eigenpairs of a dense symmetric matrix, ordered by |value| (signed) or value."""
     n = G.shape[0]
     k = min(int(k), n - 1)
-    if n <= max(4 * k, 256):
+    vals = None
+    if n > max(4 * k, 256):
+        try:
+            vals, vecs = eigsh(G, k=k, which="LM" if signed else "LA", tol=0)
+        except ArpackNoConvergence:  # degenerate spectra (e.g. rare cell types): dense fallback
+            vals = None
+    if vals is None:
         vals, vecs = eigh(G)
-        order = np.argsort(np.abs(vals) if signed else vals)[::-1][:k]
-        return vals[order], vecs[:, order]
-    vals, vecs = eigsh(G, k=k, which="LM" if signed else "LA", tol=0)
-    order = np.argsort(np.abs(vals) if signed else vals)[::-1]
+    order = np.argsort(np.abs(vals) if signed else vals)[::-1][:k]
     return vals[order], vecs[:, order]
 
 
 def top_cross_modes(G, k):
     """Leading singular triplets of a dense matrix: ``(U, s, V)``."""
     k = min(int(k), min(G.shape) - 1)
-    if min(G.shape) <= max(4 * k, 256):
-        U, s, Vt = svd(G, full_matrices=False)
-        return U[:, :k], s[:k], Vt[:k].T
-    U, s, Vt = svds(G, k=k, tol=0)
-    order = np.argsort(s)[::-1]
-    return U[:, order], s[order], Vt[order].T
+    if min(G.shape) > max(4 * k, 256):
+        try:
+            U, s, Vt = svds(G, k=k, tol=0)
+            order = np.argsort(s)[::-1]
+            return U[:, order], s[order], Vt[order].T
+        except ArpackNoConvergence:  # dense fallback
+            pass
+    U, s, Vt = svd(G, full_matrices=False)
+    return U[:, :k], s[:k], Vt[:k].T
 
 
 def _deflated(G, left, right):
@@ -311,6 +317,9 @@ class ContrastInference:
         including the use of the full-data axis for matching. Computation is in a
         label-free subspace spanned by each sample's leading ``basis_rank`` spatial
         directions; ``coverage`` reports how much of each observed mode lies in it.
+        ``fold_cos`` (units x modes) is each observed mode's match to its refit counterpart
+        with that unit left out, and ``null_statistic`` (labellings x modes) the permutation
+        distribution of t, so corrections can be recomputed without rerunning.
         """
         design = self.design
         if min(design.observed.sum(), (~design.observed).sum()) < 2:
@@ -339,6 +348,7 @@ class ContrastInference:
             c = design.coefficients(mask) * self.weights
             vals, Lf, Rf = solve(c, n_modes)
             scores = np.empty((design.n_units, len(vals)))
+            fold_cos = np.empty((design.n_units, len(vals)))
             for u in range(design.n_units):
                 include = np.ones(design.n_units, dtype=bool)
                 include[u] = False
@@ -350,15 +360,16 @@ class ContrastInference:
                     cr = Rf.T @ Ru
                     match = np.sqrt(np.abs(cl * cr)) * (np.sign(cl) == np.sign(cr))
                 best = np.argmax(match, axis=1)
+                fold_cos[u] = match[np.arange(len(best)), best]
                 lu, ru = Lu[:, best], Ru[:, best]
                 stats = [self.weights[s] * np.sum(lu * (compressed[s] @ ru), axis=0) for s in sections[u]]
                 scores[u] = np.mean(stats, axis=0)
             direction = np.sign(vals) if self.square else np.ones(len(vals))
             direction[direction == 0] = 1.0
             t = direction * _welch(scores[mask], scores[~mask])
-            return t, scores
+            return t, scores, fold_cos
 
-        observed, scores = run(design.observed)
+        observed, scores, fold_cos = run(design.observed)
         masks, exact, total = design.labellings(n_permutations, np.random.default_rng(seed))
         null = np.stack([run(mask)[0] for mask in masks])
         pvalues = _permutation_pvalues(observed, null, exact)
@@ -368,6 +379,8 @@ class ContrastInference:
             "pvalues": pvalues,
             "adjusted_pvalues": adjusted,
             "unit_scores": scores,
+            "fold_cos": fold_cos,
+            "null_statistic": null,
             "units": design.units.astype(str),
             "exact": bool(exact),
             "n_labellings": int(total),

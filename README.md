@@ -255,8 +255,9 @@ tanpopo differential -ia A1.h5ad -ia A2.h5ad -ia A3.h5ad -ib B1.h5ad -ib B2.h5ad
 - `--sequential` adds a deflation (step-down) permutation test after Vitale et al. (2017):
   the null for mode j is the leading statistic of each relabelled operator after projecting
   out observed modes 0..j-1, so subdominant modes are not judged against the dominant one.
-  p-values are non-decreasing; with `--components auto` selection stops at the first mode
-  with p > `--mode-alpha` and uses these p-values.
+  p-values are non-decreasing, so testing stops at the first mode with p > `--mode-alpha`
+  (later modes are reported as NaN; `--no-sequential-stop` computes them all). With
+  `--components auto` selection uses these p-values.
 - `--heldout-permutations N` runs a leave-one-block-out test: for every labelling the
   contrast is refitted without each block, the full-data mode is matched to its best refit
   mode, the left-out block is scored on it, and a Welch t compares groups. The whole loop is

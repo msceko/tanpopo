@@ -206,3 +206,63 @@ def test_cli_exclusion_records_gene_mask_and_exports_diagnostics(tmp_path: Path)
         assert column in table.columns
     assert table["exact_permutation"].all()
     assert table["minimum_attainable_pvalue"].iloc[0] == pytest.approx(2 / 6)
+
+
+def test_diagnostics_count_each_patient_once(tmp_path: Path):
+    """Two sections of one patient (block) enter group statistics, dominance and LOO as one."""
+    from tanpopo.workflows import app
+
+    paths = []
+    for i, shift in enumerate([2.0, 2.0, 1.0, 0.0, 0.0]):
+        path = tmp_path / f"s{i}.h5ad"
+        _labelled_adata(700 + i, shift).write_h5ad(path)
+        paths.append(str(path))
+    out = tmp_path / "diff.h5ad"
+    args = ["differential", "-ia", paths[0], "-ia", paths[1], "-ia", paths[2], "-ib", paths[3], "-ib", paths[4]]
+    args += ["-o", str(out), "--analysis-id", "d", "--radius", "1.5", "--components", "2", "--min-counts", "0"]
+    args += ["--blocks", "p,p,q,r,s", "--permutations", "50", "--heldout-permutations", "50"]
+    fitted = runner.invoke(app, args)
+    assert fitted.exit_code == 0, fitted.output
+    csv = tmp_path / "diag.csv"
+    exported = runner.invoke(app, ["export", "-i", str(out), "-o", str(csv), "--analysis-id", "d", "--diagnostics"])
+    assert exported.exit_code == 0, exported.output
+    table = pd.read_csv(csv)
+    stat = table[[f"stat[s{i}]" for i in range(5)]].to_numpy()
+    patients_a = np.c_[stat[:, :2].mean(axis=1), stat[:, 2]]  # p (two sections), q
+    np.testing.assert_allclose(table["group_a_statistic"], patients_a.mean(axis=1))
+    np.testing.assert_allclose(table["group_b_statistic"], stat[:, 3:].mean(axis=1))
+    np.testing.assert_allclose(table["value"], table["group_a_statistic"] - table["group_b_statistic"], rtol=1e-6)
+    driver_a = table["value"].to_numpy() >= 0
+    share = np.where(driver_a[:, None], np.abs(patients_a), np.abs(stat[:, 3:]))
+    np.testing.assert_allclose(table["dominance"], share.max(axis=1) / share.sum(axis=1))
+    assert table["moran_mean"].between(-1, 1).all()
+    assert table["heldout_min_fold_cos"].between(0, 1 + 1e-9).all()
+
+
+def test_morans_i_is_textbook_and_bounded():
+    from tanpopo.diagnostics import morans_i
+
+    rng = np.random.default_rng(1)
+    x, y = np.meshgrid(np.arange(40.0), np.arange(40.0))
+    coords = np.c_[x.ravel(), y.ravel()]
+    smooth = np.sin(coords[:, 0] / 6) + np.cos(coords[:, 1] / 6)
+    checker = (-1.0) ** (x.ravel() + y.ravel())
+    scores = np.c_[smooth, rng.normal(size=len(coords)), checker]
+    i = morans_i(coords, scores, radius=1.2)  # 4 rook neighbours at distance 1, none further
+    assert i[0] > 0.9 and abs(i[1]) < 0.05 and i[2] == pytest.approx(-1.0, abs=0.02)
+    # Equal weights reduce to the usual formula with a row-standardised rook matrix.
+    W = sp.csr_matrix(np.abs(coords[:, None, :] - coords[None, :, :]).sum(axis=2) == 1, dtype=float)
+    W = sp.diags(1 / np.asarray(W.sum(axis=1)).ravel()) @ W
+    z = smooth - smooth.mean()
+    assert i[0] == pytest.approx(len(z) / W.sum() * z @ (W @ z) / (z @ z))
+
+
+def test_preprocessing_never_reuses_stored_covariates():
+    from tanpopo.data import preprocess_anndata
+
+    adata = _labelled_adata(1, 0.0)
+    adata.obsm["tanpopo_covariates"] = np.ones((adata.n_obs, 1))  # left by an earlier fit
+    preprocess_anndata(adata, min_counts=0)
+    assert "tanpopo_covariates" not in adata.obsm
+    preprocess_anndata(adata, min_counts=0, covariates=["log_detected_genes"])
+    assert adata.obsm["tanpopo_covariates"].shape == (adata.n_obs, 1)

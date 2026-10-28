@@ -168,6 +168,42 @@ def _names(metadata, key):
     return [str(x) for x in np.asarray(value).tolist()]
 
 
+def morans_i(coords, scores, radius):
+    """Moran's I of each score column with Wendland weights within ``radius``.
+
+    Weights are the raw Wendland kernel (zero diagonal), row-standardised, so I lies
+    between the extreme eigenvalues of the weight matrix (within [-1, 1]) and is about 0
+    for scores placed at random. This is the textbook statistic, unlike tanpopo's
+    degree- and geometry-normalised operator kernel.
+    """
+    import scipy.sparse as sp
+
+    from tanpopo.geometry import kernel_matrix_sparse
+
+    scores = np.asarray(scores, dtype=float)
+    K = kernel_matrix_sparse(coords, radius, normalisation="none")
+    degree = np.asarray(K.sum(axis=1)).ravel()
+    W = sp.diags(np.divide(1.0, degree, out=np.zeros_like(degree), where=degree > 0)) @ K
+    z = scores - scores.mean(axis=0)
+    with np.errstate(divide="ignore", invalid="ignore"):
+        return (len(z) / W.sum()) * np.sum(z * (W @ z), axis=0) / np.sum(z * z, axis=0)
+
+
+def _sample_moran(adata, scores, radius, names):
+    """Moran's I per sample (rows of ``obs['sample']``) over the cells with finite scores."""
+    coords = np.asarray(adata.obsm["spatial"], dtype=float)
+    if "sample" in adata.obs and names:
+        sample = np.asarray(adata.obs["sample"]).astype(str)
+        groups = [np.flatnonzero(sample == name) for name in names]
+    else:
+        groups = [np.arange(adata.n_obs)]
+    out = []
+    for rows in groups:
+        rows = rows[np.all(np.isfinite(scores[rows]), axis=1)]
+        out.append(morans_i(coords[rows], scores[rows], radius) if rows.size > 2 else np.full(scores.shape[1], np.nan))
+    return np.vstack(out)
+
+
 def mode_diagnostics(adata, analysis_id, variant=None):
     """One row per fitted mode with the gates used to interpret it.
 
@@ -177,14 +213,19 @@ def mode_diagnostics(adata, analysis_id, variant=None):
       it is within 5% of the next one (modes then rotate into each other);
     - ``pvalue``, ``minimum_attainable_pvalue``, ``exact_permutation``;
     - ``sequential_pvalue`` (deflation test) and ``heldout_statistic``/``heldout_pvalue``/
-      ``heldout_adjusted_pvalue``/``heldout_coverage`` (leave-one-block-out test);
+      ``heldout_adjusted_pvalue``/``heldout_coverage`` (leave-one-block-out test), and
+      ``heldout_min_fold_cos``: the weakest match of the mode to its refit counterpart
+      over the left-out blocks (is it still found when any one block is left out?);
     - ``stat[<sample>]``: per-sample statistic (unit pair mass under ``n_spots``);
-    - ``dominance``: largest single-sample share of the driving statistic;
-    - differential only: ``group_a_statistic``, ``group_b_statistic``, ``driver``,
-      ``loo_min``/``loo_max``/``loo_sign_flips`` (leave-one-sample-out contrast);
+    - ``dominance``: largest single-block (patient) share of the driving statistic, a
+      block's statistic being the mean over its samples;
+    - differential only: ``group_a_statistic``, ``group_b_statistic`` (means over blocks,
+      as the contrast weights them), ``driver``, ``loo_min``/``loo_max``/``loo_sign_flips``
+      (leave-one-block-out contrast on the fitted axis);
     - cross only: ``pairing_in_driver`` (+u with +v or +u with -v) and
       ``mirror_cosine`` (same genes on both sides suggests spillover);
-    - ``moran_mean``/``moran_min`` and ``depth_corr_mean``/``depth_corr_max_abs``.
+    - ``moran_mean``/``moran_min`` (classical Moran's I of the stored cell scores per sample,
+      see :func:`morans_i`) and ``depth_corr_mean``/``depth_corr_max_abs``.
     """
     import pandas as pd
 
@@ -221,21 +262,30 @@ def mode_diagnostics(adata, analysis_id, variant=None):
         if heldout.get(key) is not None:
             frame[column] = _padded(heldout[key], k)
 
+    if heldout.get("fold_cos") is not None:
+        frame["heldout_min_fold_cos"] = _padded(np.min(np.asarray(heldout["fold_cos"], dtype=float), axis=0), k)
+
     statistic = _metadata_array(metadata, "sample_mode_statistic")
     names = _names(metadata, "sample_names")
     group_a = _names(metadata, "group_a")
     group_b = _names(metadata, "group_b")
+    blocks = _names(metadata, "blocks")
     if statistic is not None:
         statistic = statistic[:, :k]
         if names is None or len(names) != statistic.shape[0]:
             names = [f"sample_{i}" for i in range(statistic.shape[0])]
         for i, name in enumerate(names):
             frame[f"stat[{name}]"] = statistic[i]
+        # A patient (block) counts once: its statistic is the mean over its sections,
+        # exactly as the contrast weights it.
+        if blocks is None or len(blocks) != len(names):
+            blocks = names
+        members = [np.flatnonzero(np.asarray(blocks) == b) for b in dict.fromkeys(blocks)]
+        patient = np.vstack([statistic[m].mean(axis=0) for m in members])
         if group_a and group_b:
-            ia = [names.index(x) for x in group_a]
-            ib = [names.index(x) for x in group_b]
-            mean_a = statistic[ia].mean(axis=0)
-            mean_b = statistic[ib].mean(axis=0)
+            in_a = np.array([names[m[0]] in group_a for m in members])
+            mean_a = patient[in_a].mean(axis=0)
+            mean_b = patient[~in_a].mean(axis=0)
             frame["group_a_statistic"] = mean_a
             frame["group_b_statistic"] = mean_b
             if is_cross:
@@ -253,15 +303,13 @@ def mode_diagnostics(adata, analysis_id, variant=None):
             loo_max = np.full(k, np.nan)
             flips = np.zeros(k, dtype=int)
             for j in range(k):
-                rows = ia if driver_is_a[j] else ib
-                share = np.abs(statistic[rows, j])
+                share = np.abs(patient[in_a if driver_is_a[j] else ~in_a, j])
                 dom[j] = share.max() / share.sum() if share.sum() > 0 else np.nan
                 loo = []
-                for drop in ia + ib:
-                    a = [i for i in ia if i != drop]
-                    b = [i for i in ib if i != drop]
-                    if a and b:
-                        loo.append(statistic[a, j].mean() - statistic[b, j].mean())
+                for drop in range(len(members)):
+                    keep = np.arange(len(members)) != drop
+                    if (keep & in_a).any() and (keep & ~in_a).any():
+                        loo.append(patient[keep & in_a, j].mean() - patient[keep & ~in_a, j].mean())
                 loo = np.asarray(loo)
                 if loo.size:
                     loo_min[j], loo_max[j] = loo.min(), loo.max()
@@ -270,12 +318,18 @@ def mode_diagnostics(adata, analysis_id, variant=None):
             frame["loo_min"] = loo_min
             frame["loo_max"] = loo_max
             frame["loo_sign_flips"] = flips
-        elif statistic.shape[0] > 1:
-            share = np.abs(statistic)
+        elif len(members) > 1:
+            share = np.abs(patient)
             frame["dominance"] = share.max(axis=0) / np.maximum(share.sum(axis=0), 1e-300)
 
+    scores = getattr(result, "spot_modes", None)
+    radius = (metadata.get("model") or {}).get("radius")
+    if scores is not None and radius is not None and "spatial" in adata.obsm:
+        moran = _sample_moran(adata, np.asarray(scores, dtype=float)[:, :k], float(radius), names)
+        frame["moran_mean"] = np.nanmean(moran, axis=0)
+        frame["moran_min"] = np.nanmin(moran, axis=0)
+
     for key, label in (
-        ("sample_mode_moran", "moran"),
         ("sample_mode_depth_correlation", "depth_corr"),
         ("sample_target_depth_correlation", "target_depth_corr"),
         ("sample_neighbour_depth_correlation", "neighbour_depth_corr"),
@@ -284,12 +338,8 @@ def mode_diagnostics(adata, analysis_id, variant=None):
         if array is None:
             continue
         array = array[:, :k]
-        if label == "moran":
-            frame["moran_mean"] = np.nanmean(array, axis=0)
-            frame["moran_min"] = np.nanmin(array, axis=0)
-        else:
-            frame[f"{label}_mean"] = np.nanmean(array, axis=0)
-            frame[f"{label}_max_abs"] = np.nanmax(np.abs(array), axis=0)
+        frame[f"{label}_mean"] = np.nanmean(array, axis=0)
+        frame[f"{label}_max_abs"] = np.nanmax(np.abs(array), axis=0)
     mirror = _metadata_array(metadata, "mode_mirror_cosine")
     if mirror is not None:
         frame["mirror_cosine"] = mirror[:k]

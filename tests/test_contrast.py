@@ -135,6 +135,12 @@ def test_heldout_test_is_calibrated_and_detects_reproducible_mode():
     assert result["exact"] and result["n_labellings"] == 70
     assert result["pvalues"][0] <= result["minimum_attainable_pvalue"] + 1e-12
     assert result["coverage"][0] > 0.999
+    # The reproducible mode is found again whichever unit is left out; nulls are kept.
+    assert result["fold_cos"].shape == (8, 1)
+    assert 0.9 < result["fold_cos"].min() <= 1 + 1e-9
+    assert result["null_statistic"].shape == (70, 1)
+    observed = result["statistic"][0]
+    assert result["pvalues"][0] == pytest.approx(np.mean(result["null_statistic"][:, 0] >= observed - 1e-7 * abs(observed)))
 
 
 def test_differential_blocks_weight_patients_once_and_match_cache_operator():
@@ -177,3 +183,34 @@ def test_cache_stores_only_active_genes_without_changing_the_fit():
         model.eigenvalues, values[np.argsort(np.abs(values))[::-1][:3]], rtol=1e-8, atol=1e-10
     )
     assert np.isfinite(model.sequential_test(6, alpha=None)).all()
+
+
+def test_sequential_stop_matches_full_test_until_first_failure():
+    rng = np.random.default_rng(7)
+    inference = _synthetic_inference(rng, 5, 5, g=12, strong=10.0, weak=1.5)
+    values, left, right = inference.solve(5)
+    full, _, _ = inference.sequential_test(values, left, right, 1000)
+    stopped, _, _ = inference.sequential_test(values, left, right, 1000, alpha=0.05)
+    first_fail = int(np.argmax(full > 0.05))
+    assert full[first_fail] > 0.05 and np.isfinite(full).all()
+    np.testing.assert_allclose(stopped[: first_fail + 1], full[: first_fail + 1])
+    assert np.isnan(stopped[first_fail + 1 :]).all()
+
+
+def test_top_modes_fall_back_to_dense_when_arpack_fails(monkeypatch):
+    from scipy.sparse.linalg import ArpackNoConvergence
+
+    import tanpopo.contrast as contrast
+
+    def fail(*args, **kwargs):
+        raise ArpackNoConvergence("no convergence", np.zeros(0), np.zeros((0, 0)))
+
+    monkeypatch.setattr(contrast, "eigsh", fail)
+    monkeypatch.setattr(contrast, "svds", fail)
+    rng = np.random.default_rng(8)
+    A = rng.normal(size=(300, 300))
+    G = A + A.T
+    vals, _ = contrast.top_square_modes(G, 3, signed=False)
+    np.testing.assert_allclose(vals, np.sort(np.linalg.eigvalsh(G))[::-1][:3])
+    _, s, _ = contrast.top_cross_modes(A, 3)
+    np.testing.assert_allclose(s, np.linalg.svd(A, compute_uv=False)[:3])
