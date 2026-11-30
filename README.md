@@ -263,7 +263,10 @@ tanpopo differential -ia A1.h5ad -ia A2.h5ad -ia A3.h5ad -ib B1.h5ad -ib B2.h5ad
   mode, the left-out block is scored on it, and a Welch t compares groups. The whole loop is
   repeated for every relabelling, so the p-value accounts for the matching. Computation uses
   a label-free subspace of each section's leading `--heldout-basis-rank` spatial directions;
-  `coverage` reports how much of each mode lies in it. Needs two blocks per group.
+  `coverage` reports how much of each mode lies in it. The contrast is re-solved in that
+  subspace, so each program is matched one-to-one to the re-solved mode that tested it
+  (`program_cos`) and results are reported in program order; a program without a
+  counterpart (|cos| < 0.8) gets NaN. Needs two blocks per group.
 - `--depth-covariate` (default on) residualises `log_detected_genes` within each section;
   `--no-depth-covariate` restores the previous behaviour.
 - `--save-operators` stores the per-section operators in `uns` (sections x active genes^2
@@ -272,7 +275,9 @@ tanpopo differential -ia A1.h5ad -ia A2.h5ad -ia A3.h5ad -ib B1.h5ad -ib B2.h5ad
   recomputes inference for the stored modes without the inputs.
 
 `export --diagnostics` adds `sequential_pvalue`, `heldout_statistic`, `heldout_pvalue`,
-`heldout_adjusted_pvalue` (max over modes) and `heldout_coverage` columns.
+`heldout_adjusted_pvalue` (max over modes), `heldout_coverage`, `heldout_min_fold_cos` (the
+weakest match of the mode to its refit counterpart over left-out blocks) and
+`heldout_match_cos` columns.
 
 ## Automatic spatial mode selection
 
@@ -423,8 +428,8 @@ tanpopo export -i result.h5ad -o loadings.csv --analysis-id spatial
 For cross results add `--side target` or `--side neighbour`.
 
 `--diagnostics` writes one row per mode instead of loadings: the value and a near-degenerate
-flag, p-value and minimum attainable p-value, per-sample statistics, single-sample dominance,
-leave-one-sample-out contrast range and sign flips (differential), the driving group and
+flag, p-value and minimum attainable p-value, per-sample statistics, single-block (patient)
+dominance, leave-one-block-out contrast range and sign flips (differential), the driving group and
 `+u/+v` pairing (cross-differential), per-sample Moran's I, correlation with genes detected
 per cell (a depth axis), and for cross modes the mirror cosine `cos(u_k, v_k)` (values near 1
 mean the same genes on both sides, typical of segmentation spillover). Per-sample statistics
@@ -494,7 +499,8 @@ model = DifferentialSpatialProgramModel(
 ).fit(Ws, coords, 10, covariates=depths)
 model.permutation_test(1000)              # max-|eigenvalue| FWER p-values
 model.sequential_test(1000, alpha=0.05)   # deflation p-values
-model.heldout_test(1000)                  # dict: statistic, pvalues, adjusted_pvalues, coverage
+model.heldout_test(1000)                  # dict: statistic, pvalues, adjusted_pvalues, coverage,
+                                          # unit_scores, fold_cos, null_statistic, program_cos
 ```
 
 ## Geometry diagnostics

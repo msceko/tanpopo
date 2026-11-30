@@ -58,3 +58,22 @@ def test_cross_help_uses_covariance_geometry_surface_only():
 def test_auto_mode_selection_rejects_insufficient_permutation_resolution():
     with pytest.raises(typer.BadParameter, match="at least 19 permutations"):
         _apply_mode_inference(object(), True, 10, 0.05, 0)
+
+
+def test_include_and_exclude_take_comma_separated_labels():
+    import anndata as ad
+    import numpy as np
+    import pandas as pd
+
+    from tanpopo.data import subset_by_labels
+
+    obs = pd.DataFrame(
+        {"cell_type": pd.Categorical(["A", "B", "C", "A"]), "cluster": [1, 2, 3, 1]},
+        index=[f"c{i}" for i in range(4)],
+    )
+    kept = ad.AnnData(np.zeros((4, 1)), obs=obs.copy())
+    subset_by_labels(kept, "cell_type", "A, B", "include")
+    assert list(kept.obs["cell_type"]) == ["A", "B", "A"]
+    dropped = ad.AnnData(np.zeros((4, 1)), obs=obs.copy())
+    subset_by_labels(dropped, "cluster", "1", "exclude")  # non-string column
+    assert list(dropped.obs["cluster"]) == [2, 3]

@@ -8,14 +8,21 @@ import scipy.sparse as sp
 
 from tanpopo.covariates import compute_covariates
 from tanpopo.geometry import cross_covariance_kernels, spatial_covariance_kernels
-from tanpopo.utils import as_list, get_counts_matrix, none_to_list, pd_dtype
+from tanpopo.utils import as_list, get_counts_matrix, none_to_list
 
 
 def subset_by_labels(adata, label_key, labels, mode):
+    """Keep (``include``) or drop (``exclude``) cells whose label is listed.
+
+    ``labels`` is a comma-separated string (as the CLI passes it) or a list; labels are
+    compared as strings, whatever the dtype of the obs column.
+    """
     if label_key not in adata.obs:
         raise ValueError(f"Valid label_key is required when using {mode} labels.")
-    labels = np.array(labels, pd_dtype(adata.obs[label_key]))
-    subset = adata.obs[label_key].isin(labels)
+    if isinstance(labels, str):
+        labels = [label.strip() for label in labels.split(",") if label.strip()]
+    labels = [str(label) for label in as_list(labels)]
+    subset = adata.obs[label_key].astype(str).isin(labels).to_numpy()
     if mode == "exclude":
         subset = ~subset
     adata._inplace_subset_obs(subset)

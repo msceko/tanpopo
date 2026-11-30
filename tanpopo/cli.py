@@ -177,8 +177,14 @@ Covariates = Annotated[
         help="Comma-separated: log_total_counts,log_detected_genes,mito_fraction,ribo_fraction.",
     ),
 ]
-Include = Annotated[str | None, typer.Option("--include")]
-Exclude = Annotated[str | None, typer.Option("--exclude")]
+Include = Annotated[
+    str | None,
+    typer.Option("--include", help="Keep only cells with these --label-key labels (comma-separated)."),
+]
+Exclude = Annotated[
+    str | None,
+    typer.Option("--exclude", help="Drop cells with these --label-key labels (comma-separated)."),
+]
 Dtype = Annotated[Dtypes, typer.Option("--dtype")]
 Verbose = Annotated[bool, typer.Option("--verbose")]
 

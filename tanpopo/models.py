@@ -104,6 +104,9 @@ def _square_sample_statistics(phi, samples, weights, signs):
         mass = float(sample.K.sum())
         cov.append(quad)
         var.append(ss / max(sample.n_spots, 1))
+        # Moran-type ratio on the operator kernel (degree- and geometry-normalised), kept
+        # as ``sample_mode_moran``; the diagnostics report the textbook Moran's I instead
+        # (``tanpopo.diagnostics.morans_i``).
         with np.errstate(divide="ignore", invalid="ignore"):
             moran.append(np.where(ss > 0, (sample.n_spots / mass) * quad / ss, np.nan))
         depth.append(_depth_correlation(block, sample.W))
@@ -875,7 +878,9 @@ class _CrossSpatialProgramBase:
         self.sample_mode_statistic_ = weights[:, None] * self.sample_mode_covariance_
         self.aggregate_mode_statistic_ = contrast @ self.sample_mode_statistic_
         # Same genes on both sides of a pair (|cos| near 1) is the signature of
-        # segmentation spillover or a shared tissue gradient rather than cross-talk.
+        # segmentation spillover or a shared tissue gradient rather than cross-talk. The
+        # cosine is signed and taken over all genes (a gene excluded on one side counts as
+        # zero there); gates compare its absolute value with a threshold.
         self.mode_mirror_cosine_ = np.sum(
             column_normalize(self.target_loadings) * column_normalize(self.neighbour_loadings),
             axis=0,

@@ -26,6 +26,7 @@ def _cross(target, neighbour, values=None):
         values = np.arange(target.shape[1], 0, -1, dtype=float)
     return CrossProgramResult(
         analysis_id="x",
+        variant="default",
         values=np.asarray(values, dtype=float),
         target_loadings=target,
         neighbour_loadings=neighbour,

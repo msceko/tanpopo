@@ -18,9 +18,11 @@ import math
 import numpy as np
 import pandas as pd
 from scipy.linalg import eigh, svd
+from scipy.optimize import linear_sum_assignment
 from scipy.sparse.linalg import ArpackNoConvergence, LinearOperator, eigsh, svds
 
 from tanpopo.cache import OperatorCache
+from tanpopo.inference import _exceedances
 
 
 class ContrastDesign:
@@ -125,13 +127,8 @@ class ContrastDesign:
         return floor if exact else max(1.0 / (used + 1.0), floor)
 
 
-def _tie(x):
-    # Labellings tying with the observed statistic count despite solver round-off.
-    return x - 1e-7 * np.abs(x)
-
-
 def _permutation_pvalues(observed, null, exact):
-    exceed = np.sum(null >= _tie(np.asarray(observed))[None, :], axis=0)
+    exceed = _exceedances(observed, np.asarray(null), exact)
     return exceed / float(len(null)) if exact else (1.0 + exceed) / (len(null) + 1.0)
 
 
@@ -187,14 +184,57 @@ def _deflated(G, left, right):
 
 
 def _top_value(op, square):
+    """Largest |eigenvalue| (square) or singular value of a dense matrix or LinearOperator."""
     if square:
         n = op.shape[0]
-        if n <= 64:
-            return float(np.max(np.abs(np.linalg.eigvalsh(op @ np.eye(n)))))
-        return float(np.max(np.abs(eigsh(op, k=1, which="LM", tol=1e-10, return_eigenvectors=False))))
-    if min(op.shape) <= 64:
-        return float(np.linalg.svd(op @ np.eye(op.shape[1]), compute_uv=False)[0])
-    return float(svds(op, k=1, tol=1e-10, return_singular_vectors=False)[0])
+        if n > 64:
+            try:
+                return float(np.max(np.abs(eigsh(op, k=1, which="LM", tol=1e-10, return_eigenvectors=False))))
+            except ArpackNoConvergence:  # near-degenerate spectra: dense fallback
+                pass
+        return float(np.max(np.abs(np.linalg.eigvalsh(op @ np.eye(n)))))
+    if min(op.shape) > 64:
+        try:
+            return float(svds(op, k=1, tol=1e-10, return_singular_vectors=False)[0])
+        except ArpackNoConvergence:  # dense fallback
+            pass
+    return float(np.linalg.svd(op @ np.eye(op.shape[1]), compute_uv=False)[0])
+
+
+def _unit_columns(X):
+    norms = np.linalg.norm(X, axis=0)
+    return X / np.where(norms > 0, norms, 1.0)
+
+
+def _match_programs(left, right, modes_left, modes_right, min_cos):
+    """One-to-one match of observed programs to re-solved modes (gene space).
+
+    Returns, per program, the index of its mode (-1: no counterpart with |cos| >=
+    ``min_cos``) and the match. Cross programs use the geometric mean of the two sides'
+    |cos|, counted only when both sides agree in sign.
+    """
+    cl = _unit_columns(left).T @ modes_left
+    if modes_right is None or right is None:
+        match = np.abs(cl)
+    else:
+        cr = _unit_columns(np.asarray(right, dtype=float)).T @ modes_right
+        match = np.sqrt(np.abs(cl * cr)) * (np.sign(cl) == np.sign(cr))
+    rows, cols = linear_sum_assignment(-match)
+    mode = np.full(match.shape[0], -1)
+    cos = np.zeros(match.shape[0])
+    mode[rows], cos[rows] = cols, match[rows, cols]
+    mode[cos < min_cos] = -1
+    return mode, cos
+
+
+def _take_modes(values, mode, axis):
+    """``values`` re-indexed by program along ``axis``; NaN where a program has no mode."""
+    values = np.asarray(values, dtype=float)
+    out = np.take(values, np.maximum(mode, 0), axis=axis)
+    index = [slice(None)] * out.ndim
+    index[axis] = mode < 0
+    out[tuple(index)] = np.nan
+    return out
 
 
 class ContrastInference:
@@ -306,7 +346,8 @@ class ContrastInference:
         Ur = Ul if self.square else orth(rights)
         return Ul, Ur
 
-    def heldout_test(self, n_modes, n_permutations, seed=0, basis_rank=50, observed_left=None, observed_right=None):
+    def heldout_test(self, n_modes, n_permutations, seed=0, basis_rank=50, observed_left=None,
+                     observed_right=None, min_program_cos=0.8):
         """Leave-one-unit-out test with permutation around the whole loop.
 
         For every labelling: fit the contrast on all units and, for each unit, on the
@@ -316,9 +357,20 @@ class ContrastInference:
         procedure for every relabelling calibrates the test exactly (or by Monte Carlo),
         including the use of the full-data axis for matching. Computation is in a
         label-free subspace spanned by each sample's leading ``basis_rank`` spatial
-        directions; ``coverage`` reports how much of each observed mode lies in it.
-        ``fold_cos`` (units x modes) is each observed mode's match to its refit counterpart
-        with that unit left out, and ``null_statistic`` (labellings x modes) the permutation
+        directions, where the contrast is re-solved; ``coverage`` reports how much of each
+        observed program lies in it.
+
+        The re-solved modes can come out in a different order from the observed programs
+        when eigenvalues are close. Given ``observed_left`` (and ``observed_right`` for
+        cross contrasts), each observed program is therefore matched one-to-one to the
+        re-solved mode that tested it (|cos| in gene space; cross: geometric mean of the two
+        sides with agreeing signs), and every per-mode output is returned in program order.
+        ``program_cos`` is that match; programs matching below ``min_program_cos`` have no
+        counterpart and get NaN. The max-T adjusted p-values are unaffected by the order.
+        Without ``observed_left`` the outputs stay in re-solved order.
+
+        ``fold_cos`` (units x modes) is each mode's match to its refit counterpart with
+        that unit left out, and ``null_statistic`` (labellings x modes) the permutation
         distribution of t, so corrections can be recomputed without rerunning.
         """
         design = self.design
@@ -367,9 +419,9 @@ class ContrastInference:
             direction = np.sign(vals) if self.square else np.ones(len(vals))
             direction[direction == 0] = 1.0
             t = direction * _welch(scores[mask], scores[~mask])
-            return t, scores, fold_cos
+            return t, scores, fold_cos, Lf, Rf
 
-        observed, scores, fold_cos = run(design.observed)
+        observed, scores, fold_cos, Lf, Rf = run(design.observed)
         masks, exact, total = design.labellings(n_permutations, np.random.default_rng(seed))
         null = np.stack([run(mask)[0] for mask in masks])
         pvalues = _permutation_pvalues(observed, null, exact)
@@ -390,8 +442,18 @@ class ContrastInference:
             "subspace_dimension": int(Ul.shape[1]),
         }
         if observed_left is not None:
+            observed_left = np.asarray(observed_left, dtype=float)
             cov = np.sum((Ul.T @ observed_left) ** 2, axis=0)
             if not self.square and observed_right is not None:
+                observed_right = np.asarray(observed_right, dtype=float)
                 cov = np.minimum(cov, np.sum((Ur.T @ observed_right) ** 2, axis=0))
-            result["coverage"] = cov[: len(observed)]
+            result["coverage"] = cov
+            mode, program_cos = _match_programs(
+                observed_left, observed_right, Ul @ Lf, None if self.square else Ur @ Rf, min_program_cos
+            )
+            for key, axis in (("statistic", 0), ("pvalues", 0), ("adjusted_pvalues", 0),
+                              ("unit_scores", 1), ("fold_cos", 1), ("null_statistic", 1)):
+                result[key] = _take_modes(result[key], mode, axis)
+            result["program_mode"] = mode
+            result["program_cos"] = program_cos
         return result

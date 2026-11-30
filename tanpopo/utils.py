@@ -4,7 +4,6 @@ from contextlib import contextmanager
 from time import perf_counter
 
 import numpy as np
-import pandas as pd
 import scipy.sparse as sp
 
 
@@ -18,12 +17,6 @@ def none_to_list(value, n):
 
 def as_value(x):
     return x.value if hasattr(x, "value") else x
-
-
-def pd_dtype(series: pd.Series):
-    if isinstance(series.dtype, pd.CategoricalDtype):
-        return series.cat.categories.dtype
-    return series.dtype
 
 
 def get_counts_matrix(adata, sparse=True, layer=None):

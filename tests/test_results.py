@@ -86,6 +86,7 @@ def test_store_differential_cross_registers_cross_schema(monkeypatch):
     stored = store_multi_sample_cross_result(adatas, ["a1", "a2", "b1", "b2"], model, "diff_cross")
     result = load_result(stored, "diff_cross")
     assert isinstance(result, CrossProgramResult)
+    assert result.variant == "default"  # read by `tanpopo infer`
     np.testing.assert_allclose(result.values, model.singular_values)
     np.testing.assert_allclose(result.target_loadings, model.target_loadings)
     np.testing.assert_allclose(result.neighbour_loadings, model.neighbour_loadings)

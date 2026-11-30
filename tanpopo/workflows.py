@@ -735,6 +735,7 @@ def differential(
         covs.append(cov)
         masks.append(None if target is None else (adata.obs[label_key] == target).to_numpy())
         if as_value(spot_operator) == "label":
+            _require_obs_key(adata, label_key)
             labels.append(np.asarray(adata.obs[label_key]))
     if as_value(spot_operator) != "label":
         labels = None

@@ -35,6 +35,23 @@ class ModeSelectionResult:
         }
 
 
+def _tie(x):
+    """Threshold just below ``x`` so labellings tying with it count despite solver round-off."""
+    x = np.asarray(x, dtype=float)
+    return x - 1e-7 * np.abs(x)
+
+
+def _exceedances(observed, null, exact):
+    """Null draws at least as extreme as each observed statistic (``null``: draws x stats).
+
+    Under exact enumeration the observed labelling is one of the draws, so at least one
+    draw always counts, even if round-off moved its recomputed statistic below the tie
+    tolerance.
+    """
+    exceed = np.sum(null >= _tie(observed)[None, :], axis=0)
+    return np.maximum(exceed, 1) if exact else exceed
+
+
 def max_statistic_pvalues(observed, null_maxima, exact=False):
     """Family-wise p-values from a maximum-statistic permutation null.
 
@@ -48,9 +65,7 @@ def max_statistic_pvalues(observed, null_maxima, exact=False):
         raise ValueError("null_maxima must be one-dimensional")
     if null_maxima.size == 0:
         return np.full(observed.shape, np.nan, dtype=float)
-    # Relative tolerance so that labellings tying with the observed statistic (the
-    # observed labelling itself, or its complement) count despite solver round-off.
-    exceed = np.sum(null_maxima[:, None] >= observed[None, :] * (1.0 - 1e-7), axis=0)
+    exceed = _exceedances(observed, null_maxima[:, None], exact)
     if exact:
         return exceed / float(null_maxima.size)
     return (1.0 + exceed) / (null_maxima.size + 1.0)

@@ -3,7 +3,12 @@ import pytest
 from scipy.stats import kstest
 
 from tanpopo.cache import OperatorCache
-from tanpopo.contrast import ContrastDesign, ContrastInference
+from tanpopo.contrast import (
+    ContrastDesign,
+    ContrastInference,
+    _match_programs,
+    _permutation_pvalues,
+)
 from tanpopo.data import prepare_cross_samples, prepare_samples
 from tanpopo.inference import max_statistic_pvalues
 from tanpopo.models import DifferentialSpatialProgramModel
@@ -141,6 +146,47 @@ def test_heldout_test_is_calibrated_and_detects_reproducible_mode():
     assert result["null_statistic"].shape == (70, 1)
     observed = result["statistic"][0]
     assert result["pvalues"][0] == pytest.approx(np.mean(result["null_statistic"][:, 0] >= observed - 1e-7 * abs(observed)))
+
+
+def test_heldout_outputs_follow_the_observed_program_order():
+    rng = np.random.default_rng(14)
+    inference = _synthetic_inference(rng, 4, 4, g=8, strong=6.0, weak=3.0)
+    _, left, _ = inference.solve(4)
+    base = inference.heldout_test(3, 100, observed_left=left[:, :3])
+    flipped = inference.heldout_test(3, 100, observed_left=left[:, [2, 1, 0]])
+    np.testing.assert_array_equal(base["program_mode"], [0, 1, 2])
+    np.testing.assert_array_equal(flipped["program_mode"], [2, 1, 0])
+    assert np.all(flipped["program_cos"] > 0.999)
+    for key, axis in (("statistic", 0), ("pvalues", 0), ("coverage", 0), ("unit_scores", 1),
+                      ("fold_cos", 1), ("null_statistic", 1)):
+        np.testing.assert_allclose(flipped[key], np.flip(base[key], axis=axis))
+    np.testing.assert_allclose(flipped["adjusted_pvalues"], base["adjusted_pvalues"][::-1])
+    # A program none of the re-solved modes tested gets no result rather than a neighbour's.
+    lonely = inference.heldout_test(3, 100, observed_left=left[:, [0, 1, 3]])
+    assert lonely["program_mode"][2] == -1 and lonely["program_cos"][2] < 0.8
+    assert np.isnan(lonely["pvalues"][2]) and np.isnan(lonely["unit_scores"][:, 2]).all()
+    np.testing.assert_allclose(lonely["pvalues"][:2], base["pvalues"][:2])
+
+
+def test_cross_programs_match_on_both_sides_with_agreeing_signs():
+    rng = np.random.default_rng(15)
+    U, _ = np.linalg.qr(rng.normal(size=(10, 3)))
+    V, _ = np.linalg.qr(rng.normal(size=(9, 3)))
+    order, signs = [1, 2, 0], np.array([-1.0, 1.0, -1.0])
+    mode, cos = _match_programs(U, V, U[:, order] * signs, V[:, order] * signs, 0.8)
+    np.testing.assert_array_equal(mode, [2, 0, 1])
+    np.testing.assert_allclose(cos, 1.0)
+    # Opposite signs on the two sides are not the same pairing.
+    mode, _ = _match_programs(U, V, U[:, order], -V[:, order], 0.8)
+    np.testing.assert_array_equal(mode, [-1, -1, -1])
+
+
+def test_exact_pvalues_count_the_observed_labelling():
+    # Round-off can move the recomputed observed statistic below the tie tolerance.
+    null = np.array([[1.0], [2.0], [4.999]])
+    assert _permutation_pvalues(np.array([5.0]), null, exact=True)[0] == pytest.approx(1 / 3)
+    assert max_statistic_pvalues([5.0], null[:, 0], exact=True)[0] == pytest.approx(1 / 3)
+    assert max_statistic_pvalues([5.0], null[:, 0], exact=False)[0] == pytest.approx(1 / 4)
 
 
 def test_differential_blocks_weight_patients_once_and_match_cache_operator():

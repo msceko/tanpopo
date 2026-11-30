@@ -102,6 +102,7 @@ class ProgramResult:
 @dataclass(frozen=True)
 class CrossProgramResult:
     analysis_id: str
+    variant: str
     values: np.ndarray
     target_loadings: np.ndarray
     neighbour_loadings: np.ndarray
@@ -197,6 +198,7 @@ def load_result(adata, analysis_id, variant=None):
         neighbour_modes_key = spec.get("neighbour_modes_key")
         return CrossProgramResult(
             analysis_id=str(analysis_id),
+            variant=variant,
             values=values,
             target_loadings=np.asarray(adata.varm[spec["target_loadings_key"]]),
             neighbour_loadings=np.asarray(adata.varm[spec["neighbour_loadings_key"]]),

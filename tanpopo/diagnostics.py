@@ -171,10 +171,10 @@ def _names(metadata, key):
 def morans_i(coords, scores, radius):
     """Moran's I of each score column with Wendland weights within ``radius``.
 
-    Weights are the raw Wendland kernel (zero diagonal), row-standardised, so I lies
-    between the extreme eigenvalues of the weight matrix (within [-1, 1]) and is about 0
-    for scores placed at random. This is the textbook statistic, unlike tanpopo's
-    degree- and geometry-normalised operator kernel.
+    Weights are the raw Wendland kernel (zero diagonal), row-standardised, so I is
+    about 0 for scores placed at random and, when every cell has a neighbour, lies within
+    [-1, 1]; cells without neighbours inflate the n / sum(W) factor. This is the textbook
+    statistic, unlike tanpopo's degree- and geometry-normalised operator kernel.
     """
     import scipy.sparse as sp
 
@@ -215,7 +215,9 @@ def mode_diagnostics(adata, analysis_id, variant=None):
     - ``sequential_pvalue`` (deflation test) and ``heldout_statistic``/``heldout_pvalue``/
       ``heldout_adjusted_pvalue``/``heldout_coverage`` (leave-one-block-out test), and
       ``heldout_min_fold_cos``: the weakest match of the mode to its refit counterpart
-      over the left-out blocks (is it still found when any one block is left out?);
+      over the left-out blocks (is it still found when any one block is left out?), and
+      ``heldout_match_cos``: the match of the program to the re-solved mode that tested it
+      (held-out columns are NaN for a program without one);
     - ``stat[<sample>]``: per-sample statistic (unit pair mass under ``n_spots``);
     - ``dominance``: largest single-block (patient) share of the driving statistic, a
       block's statistic being the mean over its samples;
@@ -223,7 +225,9 @@ def mode_diagnostics(adata, analysis_id, variant=None):
       as the contrast weights them), ``driver``, ``loo_min``/``loo_max``/``loo_sign_flips``
       (leave-one-block-out contrast on the fitted axis);
     - cross only: ``pairing_in_driver`` (+u with +v or +u with -v) and
-      ``mirror_cosine`` (same genes on both sides suggests spillover);
+      ``mirror_cosine`` (signed cosine between the target and neighbour loadings over all
+      genes, a gene excluded on one side counting as zero there; a large absolute value,
+      the same genes on both sides, suggests spillover);
     - ``moran_mean``/``moran_min`` (classical Moran's I of the stored cell scores per sample,
       see :func:`morans_i`) and ``depth_corr_mean``/``depth_corr_max_abs``.
     """
@@ -258,6 +262,7 @@ def mode_diagnostics(adata, analysis_id, variant=None):
         ("pvalues", "heldout_pvalue"),
         ("adjusted_pvalues", "heldout_adjusted_pvalue"),
         ("coverage", "heldout_coverage"),
+        ("program_cos", "heldout_match_cos"),
     ):
         if heldout.get(key) is not None:
             frame[column] = _padded(heldout[key], k)
