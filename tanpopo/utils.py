@@ -34,6 +34,13 @@ def column_normalize(X, eps=1e-12):
     return X / np.maximum(norms, eps)
 
 
+def mirror_cosine(target, neighbour):
+    """Signed cosine between matching columns of target and neighbour gene loadings (all
+    genes). A large absolute value, the same genes on both sides of a pair, is the signature
+    of segmentation spillover or a shared tissue gradient rather than cross-talk."""
+    return np.sum(column_normalize(target) * column_normalize(neighbour), axis=0)
+
+
 @contextmanager
 def timed(label: str, enabled: bool, sink=print):
     if not enabled:

@@ -273,6 +273,9 @@ tanpopo differential -ia A1.h5ad -ia A2.h5ad -ia A3.h5ad -ib B1.h5ad -ib B2.h5ad
   values; use `--dtype float32` to halve them). `tanpopo infer -i differential.h5ad -id
   <analysis-id> --permutations 5000 --sequential --heldout-permutations 2000` then
   recomputes inference for the stored modes without the inputs.
+  In Python, `ContrastInference.from_record(record)` rebuilds the same object from that
+  record; `.subset(samples, in_a)` re-tests a sub-contrast (a patient left out, a site or
+  batch slice) without refitting, and `dense=True` solves without ARPACK.
 
 `export --diagnostics` adds `sequential_pvalue`, `heldout_statistic`, `heldout_pvalue`,
 `heldout_adjusted_pvalue` (max over modes), `heldout_coverage`, `heldout_min_fold_cos` (the

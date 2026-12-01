@@ -204,6 +204,59 @@ def _sample_moran(adata, scores, radius, names):
     return np.vstack(out)
 
 
+def block_gates(statistic, values, blocks, in_a=None, cross=False):
+    """Per-mode gates from per-sample statistics (samples x modes).
+
+    A block (patient) counts once: its statistic is the mean over its samples, exactly as
+    the contrast weights it. ``in_a`` flags group-A samples; without it only ``dominance``
+    over all blocks is returned. With it: ``group_a_statistic``/``group_b_statistic``,
+    ``driver`` (square: sign of ``values``; cross: the group with the larger |mean|),
+    ``pairing_in_driver`` (cross), ``dominance`` (largest block share of the driving
+    group's statistic) and ``loo_min``/``loo_max``/``loo_sign_flips`` (leave-one-block-out
+    contrast on the fitted axis).
+    """
+    statistic = np.asarray(statistic, dtype=float)
+    values = np.asarray(values, dtype=float)
+    k = statistic.shape[1]
+    blocks = np.asarray(blocks).astype(str)
+    members = [np.flatnonzero(blocks == b) for b in dict.fromkeys(blocks)]
+    patient = np.vstack([statistic[m].mean(axis=0) for m in members])
+    if in_a is None:
+        if len(members) < 2:
+            return {}
+        share = np.abs(patient)
+        return {"dominance": share.max(axis=0) / np.maximum(share.sum(axis=0), 1e-300)}
+    unit_a = np.asarray(in_a, dtype=bool)[[m[0] for m in members]]
+    mean_a, mean_b = patient[unit_a].mean(axis=0), patient[~unit_a].mean(axis=0)
+    out = {"group_a_statistic": mean_a, "group_b_statistic": mean_b}
+    if cross:
+        driver_is_a = np.abs(mean_a) >= np.abs(mean_b)
+        contrast = mean_a - mean_b
+    else:
+        driver_is_a = values >= 0
+        contrast = values
+    out["driver"] = np.where(driver_is_a, "A", "B")
+    if cross:
+        driver_stat = np.where(driver_is_a, mean_a, mean_b)
+        out["pairing_in_driver"] = np.where(driver_stat >= 0, "+u with +v", "+u with -v")
+    dom, loo_min, loo_max = np.full(k, np.nan), np.full(k, np.nan), np.full(k, np.nan)
+    flips = np.zeros(k, dtype=int)
+    for j in range(k):
+        share = np.abs(patient[unit_a if driver_is_a[j] else ~unit_a, j])
+        dom[j] = share.max() / share.sum() if share.sum() > 0 else np.nan
+        loo = []
+        for drop in range(len(members)):
+            keep = np.arange(len(members)) != drop
+            if (keep & unit_a).any() and (keep & ~unit_a).any():
+                loo.append(patient[keep & unit_a, j].mean() - patient[keep & ~unit_a, j].mean())
+        loo = np.asarray(loo)
+        if loo.size:
+            loo_min[j], loo_max[j] = loo.min(), loo.max()
+            flips[j] = int(np.sum(np.sign(loo) != np.sign(contrast[j])))
+    out.update(dominance=dom, loo_min=loo_min, loo_max=loo_max, loo_sign_flips=flips)
+    return out
+
+
 def mode_diagnostics(adata, analysis_id, variant=None):
     """One row per fitted mode with the gates used to interpret it.
 
@@ -281,51 +334,11 @@ def mode_diagnostics(adata, analysis_id, variant=None):
             names = [f"sample_{i}" for i in range(statistic.shape[0])]
         for i, name in enumerate(names):
             frame[f"stat[{name}]"] = statistic[i]
-        # A patient (block) counts once: its statistic is the mean over its sections,
-        # exactly as the contrast weights it.
         if blocks is None or len(blocks) != len(names):
             blocks = names
-        members = [np.flatnonzero(np.asarray(blocks) == b) for b in dict.fromkeys(blocks)]
-        patient = np.vstack([statistic[m].mean(axis=0) for m in members])
-        if group_a and group_b:
-            in_a = np.array([names[m[0]] in group_a for m in members])
-            mean_a = patient[in_a].mean(axis=0)
-            mean_b = patient[~in_a].mean(axis=0)
-            frame["group_a_statistic"] = mean_a
-            frame["group_b_statistic"] = mean_b
-            if is_cross:
-                driver_is_a = np.abs(mean_a) >= np.abs(mean_b)
-                contrast = mean_a - mean_b
-            else:
-                driver_is_a = values >= 0
-                contrast = values
-            frame["driver"] = np.where(driver_is_a, "A", "B")
-            if is_cross:
-                driver_stat = np.where(driver_is_a, mean_a, mean_b)
-                frame["pairing_in_driver"] = np.where(driver_stat >= 0, "+u with +v", "+u with -v")
-            dom = np.full(k, np.nan)
-            loo_min = np.full(k, np.nan)
-            loo_max = np.full(k, np.nan)
-            flips = np.zeros(k, dtype=int)
-            for j in range(k):
-                share = np.abs(patient[in_a if driver_is_a[j] else ~in_a, j])
-                dom[j] = share.max() / share.sum() if share.sum() > 0 else np.nan
-                loo = []
-                for drop in range(len(members)):
-                    keep = np.arange(len(members)) != drop
-                    if (keep & in_a).any() and (keep & ~in_a).any():
-                        loo.append(patient[keep & in_a, j].mean() - patient[keep & ~in_a, j].mean())
-                loo = np.asarray(loo)
-                if loo.size:
-                    loo_min[j], loo_max[j] = loo.min(), loo.max()
-                    flips[j] = int(np.sum(np.sign(loo) != np.sign(contrast[j])))
-            frame["dominance"] = dom
-            frame["loo_min"] = loo_min
-            frame["loo_max"] = loo_max
-            frame["loo_sign_flips"] = flips
-        elif len(members) > 1:
-            share = np.abs(patient)
-            frame["dominance"] = share.max(axis=0) / np.maximum(share.sum(axis=0), 1e-300)
+        in_a = np.array([n in group_a for n in names]) if group_a and group_b else None
+        for column, value in block_gates(statistic, values, blocks, in_a, cross=is_cross).items():
+            frame[column] = value
 
     scores = getattr(result, "spot_modes", None)
     radius = (metadata.get("model") or {}).get("radius")

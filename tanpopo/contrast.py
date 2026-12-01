@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import itertools
 import math
+from dataclasses import replace
 
 import numpy as np
 import pandas as pd
@@ -138,12 +139,14 @@ def _welch(a, b, eps=1e-300):
     return (a.mean(axis=0) - b.mean(axis=0)) / np.sqrt(va / len(a) + vb / len(b) + eps)
 
 
-def top_square_modes(G, k, signed=True):
-    """Leading eigenpairs of a dense symmetric matrix, ordered by |value| (signed) or value."""
+def top_square_modes(G, k, signed=True, dense=False):
+    """Leading eigenpairs of a dense symmetric matrix, ordered by |value| (signed) or value.
+
+    ``dense`` skips ARPACK, which can crawl (without failing) on near-degenerate spectra."""
     n = G.shape[0]
     k = min(int(k), n - 1)
     vals = None
-    if n > max(4 * k, 256):
+    if not dense and n > max(4 * k, 256):
         try:
             vals, vecs = eigsh(G, k=k, which="LM" if signed else "LA", tol=0)
         except ArpackNoConvergence:  # degenerate spectra (e.g. rare cell types): dense fallback
@@ -154,10 +157,10 @@ def top_square_modes(G, k, signed=True):
     return vals[order], vecs[:, order]
 
 
-def top_cross_modes(G, k):
-    """Leading singular triplets of a dense matrix: ``(U, s, V)``."""
+def top_cross_modes(G, k, dense=False):
+    """Leading singular triplets of a dense matrix: ``(U, s, V)``; ``dense`` skips ARPACK."""
     k = min(int(k), min(G.shape) - 1)
-    if min(G.shape) > max(4 * k, 256):
+    if not dense and min(G.shape) > max(4 * k, 256):
         try:
             U, s, Vt = svds(G, k=k, tol=0)
             order = np.argsort(s)[::-1]
@@ -183,17 +186,17 @@ def _deflated(G, left, right):
     return LinearOperator(G.shape, matvec=matvec, rmatvec=rmatvec, matmat=matvec, rmatmat=rmatvec, dtype=G.dtype)
 
 
-def _top_value(op, square):
+def _top_value(op, square, dense=False):
     """Largest |eigenvalue| (square) or singular value of a dense matrix or LinearOperator."""
     if square:
         n = op.shape[0]
-        if n > 64:
+        if not dense and n > 64:
             try:
                 return float(np.max(np.abs(eigsh(op, k=1, which="LM", tol=1e-10, return_eigenvectors=False))))
             except ArpackNoConvergence:  # near-degenerate spectra: dense fallback
                 pass
         return float(np.max(np.abs(np.linalg.eigvalsh(op @ np.eye(n)))))
-    if min(op.shape) > 64:
+    if not dense and min(op.shape) > 64:
         try:
             return float(svds(op, k=1, tol=1e-10, return_singular_vectors=False)[0])
         except ArpackNoConvergence:  # dense fallback
@@ -238,15 +241,20 @@ def _take_modes(values, mode, axis):
 
 
 class ContrastInference:
-    """Permutation, sequential and held-out inference for one cached contrast."""
+    """Permutation, sequential and held-out inference for one cached contrast.
 
-    def __init__(self, cache, design, weights, left_scale=None, right_scale=None):
+    ``dense=True`` solves every eigen/singular problem densely instead of with ARPACK
+    (same results; use it when ARPACK is slow on near-degenerate spectra).
+    """
+
+    def __init__(self, cache, design, weights, left_scale=None, right_scale=None, dense=False):
         self.cache = cache
         self.design = design
         self.weights = np.asarray(weights, dtype=float)
         self.left_scale = left_scale
         self.right_scale = right_scale
         self.square = cache.kind == "square"
+        self.dense = bool(dense)
 
     def to_record(self):
         """Cache plus everything needed to rebuild this object, as a dict for ``uns``."""
@@ -259,14 +267,31 @@ class ContrastInference:
         return record
 
     @classmethod
-    def from_record(cls, record):
+    def from_record(cls, record, dense=False):
         cache = OperatorCache.from_record(record)
         design = ContrastDesign(
             cache.n_samples, record["positive"], record["negative"], record["blocks"], record.get("strata")
         )
         scales = [None if record.get(key) is None else np.asarray(record[key], dtype=float)
                   for key in ("left_scale", "right_scale")]
-        return cls(cache, design, record["weights"], *scales)
+        return cls(cache, design, record["weights"], *scales, dense=dense)
+
+    def subset(self, samples, in_a, strata=None):
+        """Inference for a sub-contrast of the stored samples, without refitting.
+
+        ``samples`` indexes the kept samples (in their new order) and ``in_a`` flags, per
+        kept sample, membership of group A (the rest form group B). Blocks, weights and
+        gene scales carry over; ``strata`` (one value per kept sample) is optional. Use it
+        for leave-one-block-out contrasts, site or batch slices and relabelled controls.
+        """
+        idx = np.asarray(samples, dtype=int)
+        in_a = np.asarray(in_a, dtype=bool)
+        c = self.cache
+        cache = replace(c, operators=c.operators[idx], left_variance=c.left_variance[idx],
+                        right_variance=None if c.right_variance is None else c.right_variance[idx])
+        design = ContrastDesign(idx.size, np.flatnonzero(in_a), np.flatnonzero(~in_a),
+                                np.asarray(self.design.blocks)[idx], strata)
+        return type(self)(cache, design, self.weights[idx], self.left_scale, self.right_scale, self.dense)
 
     def operator(self, unit_a, include=None):
         coefficients = self.design.coefficients(unit_a, include) * self.weights
@@ -277,15 +302,15 @@ class ContrastInference:
         """Observed modes: square ``(values, V, V)``, cross ``(s, U, V)``."""
         G = self.operator(self.design.observed)
         if self.square:
-            values, V = top_square_modes(G, k, signed=True)
+            values, V = top_square_modes(G, k, signed=True, dense=self.dense)
             return values, V, V
-        U, s, V = top_cross_modes(G, k)
+        U, s, V = top_cross_modes(G, k, dense=self.dense)
         return s, U, V
 
     def permutation_test(self, n_permutations, seed=0):
         """Max-|eigenvalue| (or max singular value) null over unit labellings."""
         masks, exact, total = self.design.labellings(n_permutations, np.random.default_rng(seed))
-        null = np.array([_top_value(self.operator(mask), self.square) for mask in masks])
+        null = np.array([_top_value(self.operator(mask), self.square, self.dense) for mask in masks])
         return null, exact, total
 
     def sequential_test(self, values, left, right, n_permutations, seed=0, alpha=None, chunk=4):
@@ -311,7 +336,7 @@ class ContrastInference:
             for b, mask in enumerate(masks):
                 G = self.operator(mask)
                 for j in range(start, stop):
-                    null[b, j - start] = _top_value(_deflated(G, left[:, :j], right[:, :j]), self.square)
+                    null[b, j - start] = _top_value(_deflated(G, left[:, :j], right[:, :j]), self.square, self.dense)
             for j, p in zip(range(start, stop), _permutation_pvalues(observed[start:stop], null, exact)):
                 previous = max(previous, float(p))
                 pvalues[j] = previous
@@ -331,10 +356,10 @@ class ContrastInference:
             if right_scale is not None:
                 Mi = Mi * right_scale[None, :]
             if self.square:
-                _, V = top_square_modes(Mi, rank, signed=False)
+                _, V = top_square_modes(Mi, rank, signed=False, dense=self.dense)
                 lefts.append(V)
             else:
-                U, _, V = top_cross_modes(Mi, rank)
+                U, _, V = top_cross_modes(Mi, rank, dense=self.dense)
                 lefts.append(U)
                 rights.append(V)
 
@@ -391,9 +416,9 @@ class ContrastInference:
         def solve(c, k):
             G = np.tensordot(c, compressed, axes=1)
             if self.square:
-                vals, V = top_square_modes(0.5 * (G + G.T), k, signed=True)
+                vals, V = top_square_modes(0.5 * (G + G.T), k, signed=True, dense=self.dense)
                 return vals, V, V
-            U, s, V = top_cross_modes(G, k)
+            U, s, V = top_cross_modes(G, k, dense=self.dense)
             return s, U, V
 
         def run(mask):

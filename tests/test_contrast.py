@@ -260,3 +260,37 @@ def test_top_modes_fall_back_to_dense_when_arpack_fails(monkeypatch):
     np.testing.assert_allclose(vals, np.sort(np.linalg.eigvalsh(G))[::-1][:3])
     _, s, _ = contrast.top_cross_modes(A, 3)
     np.testing.assert_allclose(s, np.linalg.svd(A, compute_uv=False)[:3])
+
+
+def test_dense_solves_never_call_arpack(monkeypatch):
+    import tanpopo.contrast as contrast
+
+    def called(*args, **kwargs):
+        raise AssertionError("ARPACK called with dense=True")
+
+    monkeypatch.setattr(contrast, "eigsh", called)
+    monkeypatch.setattr(contrast, "svds", called)
+    rng = np.random.default_rng(9)
+    A = rng.normal(size=(300, 300))
+    vals, _ = contrast.top_square_modes(A + A.T, 3, dense=True)
+    np.testing.assert_allclose(np.abs(vals), np.sort(np.abs(np.linalg.eigvalsh(A + A.T)))[::-1][:3])
+    contrast.top_cross_modes(A, 3, dense=True)
+    inference = _synthetic_inference(rng, 3, 3, g=80, strong=2.0)  # g > 64: ARPACK by default
+    dense = ContrastInference.from_record(inference.to_record(), dense=True)
+    values, left, right = dense.solve(2)
+    dense.permutation_test(4)
+    dense.sequential_test(values, left, right, 4)
+
+
+def test_subset_matches_a_contrast_built_on_the_kept_samples():
+    rng = np.random.default_rng(10)
+    inference = _synthetic_inference(rng, 4, 4, strong=1.0)
+    keep, in_a = [0, 1, 2, 5, 6, 7], [True, True, True, False, False, False]
+    sub = inference.subset(keep, in_a)
+    cache = inference.cache
+    reference = ContrastInference(OperatorCache("square", cache.operators[keep], cache.left_variance[keep]),
+                                  ContrastDesign(6, range(3), range(3, 6)), inference.weights[keep])
+    np.testing.assert_allclose(sub.solve(3)[0], reference.solve(3)[0])
+    np.testing.assert_allclose(sub.permutation_test(20)[0], reference.permutation_test(20)[0])
+    everything = inference.subset(range(8), inference.design.observed[inference.design.unit_of])
+    np.testing.assert_allclose(everything.solve(3)[0], inference.solve(3)[0])

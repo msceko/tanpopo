@@ -2,6 +2,19 @@
 
 ## Unreleased
 
+### Re-analysis helpers
+
+- `ContrastInference.subset(samples, in_a, strata=None)` re-tests a sub-contrast of the
+  stored sections (a patient left out, a site or batch slice) without refitting; blocks,
+  weights and gene scales carry over.
+- `dense=True` on `ContrastInference` / `from_record` (and `top_square_modes`,
+  `top_cross_modes`) solves without ARPACK, which can crawl without failing on
+  near-degenerate spectra. Results are unchanged.
+- `diagnostics.block_gates` computes the per-patient gates of `mode_diagnostics` (group
+  means, driver, dominance, leave-one-block-out) from a samples x modes statistic array, and
+  `utils.mirror_cosine` the cross-mode mirror cosine, so simulations can compute the gates
+  exactly as the diagnostics do. `mode_diagnostics` output is unchanged.
+
 ### Phase 1 audit fixes
 
 - **Held-out results are now in program order.** The held-out test re-solves the observed
@@ -68,7 +81,7 @@
   copies; the duplicate CSC expression copies were removed.
 - Removed dead code (`SumGeneOperator`, `GeneKernel.scores_from_loadings`,
   `utils.center_columns`, refit-based contrast helpers). `requires-python >= 3.10`;
-  LICENSE, CITATION.cff, ruff and GitHub Actions CI added.
+  LICENSE, CITATION.cff and ruff added.
 
 ### Earlier unreleased changes
 

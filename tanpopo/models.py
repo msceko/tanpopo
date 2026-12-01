@@ -32,7 +32,7 @@ from tanpopo.operators import (
     projected_svd,
 )
 from tanpopo.projection import SpotProjector
-from tanpopo.utils import column_normalize, timed
+from tanpopo.utils import column_normalize, mirror_cosine, timed
 
 VALID_OBJECTIVES = {"covariance", "gene_standardized", "gain"}
 
@@ -877,14 +877,9 @@ class _CrossSpatialProgramBase:
         self.sample_mode_covariance_ = self._sample_mode_covariance() * self._statistic_scale_
         self.sample_mode_statistic_ = weights[:, None] * self.sample_mode_covariance_
         self.aggregate_mode_statistic_ = contrast @ self.sample_mode_statistic_
-        # Same genes on both sides of a pair (|cos| near 1) is the signature of
-        # segmentation spillover or a shared tissue gradient rather than cross-talk. The
-        # cosine is signed and taken over all genes (a gene excluded on one side counts as
-        # zero there); gates compare its absolute value with a threshold.
-        self.mode_mirror_cosine_ = np.sum(
-            column_normalize(self.target_loadings) * column_normalize(self.neighbour_loadings),
-            axis=0,
-        )
+        # Signed, over all genes (a gene excluded on one side counts as zero there); gates
+        # compare its absolute value with a threshold.
+        self.mode_mirror_cosine_ = mirror_cosine(self.target_loadings, self.neighbour_loadings)
         self.sample_target_depth_correlation_ = np.vstack(
             [
                 _depth_correlation(modes, sample.W_target)
