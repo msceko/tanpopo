@@ -36,6 +36,7 @@ from tanpopo.cli import (
     HeldoutBasisRank,
     HeldoutPermutations,
     Include,
+    InPlace,
     InputPath,
     InputPaths,
     InputPathsA,
@@ -50,6 +51,7 @@ from tanpopo.cli import (
     NeighbourLabels,
     Objective,
     ObjectiveTypes,
+    OutputDir,
     OutputPath,
     Permutations,
     Radius,
@@ -95,6 +97,7 @@ from tanpopo.io import (
     store_multi_sample_cross_result,
     store_multi_sample_result,
     store_sample_result,
+    write_sample_files,
 )
 from tanpopo.models import (
     CrossSpatialProgramModel,
@@ -369,6 +372,20 @@ def _contrast_extra(model, save_operators):
     return extra
 
 
+def _lean_output(output, output_dir, in_place):
+    """Check the output options; True when results are written per sample (inputs are then read lean)."""
+    if (output is not None) + (output_dir is not None) + bool(in_place) > 1:
+        raise typer.BadParameter("Use only one of --output, --output-dir and --in-place")
+    return output_dir is not None or bool(in_place)
+
+
+def _write_multi(combined, output, output_dir, in_place, fnames, sample_names, analysis_id):
+    if output is not None:
+        combined.write_h5ad(output)
+    elif output_dir is not None or in_place:
+        write_sample_files(combined, sample_names, fnames, analysis_id, output_dir)
+
+
 def _pre_args(
     target_sum,
     transform,
@@ -542,6 +559,8 @@ def programs(
 def shared(
     fnames: InputPaths,
     output: OutputPath = None,
+    output_dir: OutputDir = None,
+    in_place: InPlace = False,
     analysis_id: ExperimentId = "shared",
     radius: Radius = None,
     sample_names: SampleNames = None,
@@ -592,7 +611,8 @@ def shared(
         include,
         exclude,
     )
-    adatas, sample_names = load_preprocess_samples(fnames, sample_names, verbose=verbose, **pre)
+    lean = _lean_output(output, output_dir, in_place)
+    adatas, sample_names = load_preprocess_samples(fnames, sample_names, verbose=verbose, lean=lean, **pre)
     target = _single_multisample_label(adatas, subset_labels, label_key)
     W, coords, covs, labels, masks = [], [], [], [], []
     for adata in adatas:
@@ -654,8 +674,7 @@ def shared(
         variant="default" if target is None else key.lstrip("_"),
         analysis_type="shared_program",
     )
-    if output is not None:
-        combined.write_h5ad(output)
+    _write_multi(combined, output, output_dir, in_place, fnames, sample_names, analysis_id)
     return combined
 
 
@@ -664,6 +683,8 @@ def differential(
     fnames_a: InputPathsA,
     fnames_b: InputPathsB,
     output: OutputPath = None,
+    output_dir: OutputDir = None,
+    in_place: InPlace = False,
     analysis_id: ExperimentId = "differential",
     radius: Radius = None,
     sample_names: SampleNames = None,
@@ -725,7 +746,8 @@ def differential(
         include,
         exclude,
     )
-    adatas, sample_names = load_preprocess_samples(fnames, sample_names, verbose=verbose, **pre)
+    lean = _lean_output(output, output_dir, in_place)
+    adatas, sample_names = load_preprocess_samples(fnames, sample_names, verbose=verbose, lean=lean, **pre)
     target = _single_multisample_label(adatas, subset_labels, label_key)
     W, coords, covs, labels, masks = [], [], [], [], []
     for adata in adatas:
@@ -806,8 +828,7 @@ def differential(
         variant="default" if target is None else key.lstrip("_"),
         analysis_type="differential_program",
     )
-    if output is not None:
-        combined.write_h5ad(output)
+    _write_multi(combined, output, output_dir, in_place, fnames, sample_names, analysis_id)
     return combined
 
 
@@ -933,6 +954,8 @@ def cross_shared(
     target_labels: TargetLabels,
     neighbour_labels: NeighbourLabels,
     output: OutputPath = None,
+    output_dir: OutputDir = None,
+    in_place: InPlace = False,
     analysis_id: ExperimentId = "cross_shared",
     radius: Radius = None,
     sample_names: SampleNames = None,
@@ -978,7 +1001,8 @@ def cross_shared(
         include,
         exclude,
     )
-    adatas, sample_names = load_preprocess_samples(fnames, sample_names, verbose=verbose, **pre)
+    lean = _lean_output(output, output_dir, in_place)
+    adatas, sample_names = load_preprocess_samples(fnames, sample_names, verbose=verbose, lean=lean, **pre)
     (
         targets,
         neighbours,
@@ -1050,8 +1074,7 @@ def cross_shared(
         },
         analysis_type="shared_cross",
     )
-    if output is not None:
-        combined.write_h5ad(output)
+    _write_multi(combined, output, output_dir, in_place, fnames, sample_names, analysis_id)
     return combined
 
 
@@ -1063,6 +1086,8 @@ def cross_differential(
     target_labels: TargetLabels,
     neighbour_labels: NeighbourLabels,
     output: OutputPath = None,
+    output_dir: OutputDir = None,
+    in_place: InPlace = False,
     analysis_id: ExperimentId = "cross_differential",
     radius: Radius = None,
     sample_names: SampleNames = None,
@@ -1119,7 +1144,8 @@ def cross_differential(
         include,
         exclude,
     )
-    adatas, sample_names = load_preprocess_samples(fnames, sample_names, verbose=verbose, **pre)
+    lean = _lean_output(output, output_dir, in_place)
+    adatas, sample_names = load_preprocess_samples(fnames, sample_names, verbose=verbose, lean=lean, **pre)
     (
         targets,
         neighbours,
@@ -1211,8 +1237,7 @@ def cross_differential(
         },
         analysis_type="differential_cross",
     )
-    if output is not None:
-        combined.write_h5ad(output)
+    _write_multi(combined, output, output_dir, in_place, fnames, sample_names, analysis_id)
     return combined
 
 
@@ -1605,7 +1630,8 @@ def export_result(
         if side not in {"target", "neighbour"}:
             raise typer.BadParameter("Cross results require --side target or --side neighbour")
         frame = result.target_frame() if side == "target" else result.neighbour_frame()
-    frame.to_csv(output, index=True, index_label="gene")
+    # Genes outside the fit are NaN in a per-sample file (--in-place) that keeps all of its own genes.
+    frame.dropna(how="all").to_csv(output, index=True, index_label="gene")
 
 
 @app.command("compare", no_args_is_help=True)

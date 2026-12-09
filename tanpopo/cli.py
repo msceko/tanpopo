@@ -62,6 +62,27 @@ InputPathsB = Annotated[
     typer.Option("--input-b", "-ib", exists=True, dir_okay=False, readable=True),
 ]
 OutputPath = Annotated[Path | None, typer.Option("--output", "-o", dir_okay=False)]
+OutputDir = Annotated[
+    Path | None,
+    typer.Option(
+        "--output-dir",
+        file_okay=False,
+        help=(
+            "Instead of one combined file (-o), write one file per input sample, DIR/<name>.h5ad, holding "
+            "its cells, coordinates and results but no expression."
+        ),
+    ),
+]
+InPlace = Annotated[
+    bool,
+    typer.Option(
+        "--in-place",
+        help=(
+            "Instead of writing a new file, add each sample's results to its input file. Give every fit a "
+            "distinct --analysis-id: a fit replaces an earlier one with the same id."
+        ),
+    ),
+]
 Layer = Annotated[
     str | None, typer.Option("--layer", help="AnnData layer to analyse instead of X.")
 ]

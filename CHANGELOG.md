@@ -2,6 +2,18 @@
 
 ## Unreleased
 
+### Per-sample output of multi-sample fits
+
+- `shared`, `differential`, `cross-shared` and `cross-differential` take `--output-dir DIR`
+  (one results-only file per sample, `DIR/<sample>.h5ad`) or `--in-place` (results added to
+  each input file, written through a locked copy that replaces the file). Each file's record
+  gets `members`: the fit's samples, their result and input files, and the sample it holds.
+  `-o` is unchanged.
+- In these modes inputs are read without stored results (`io.read_lean`), and the per-sample
+  Moran's I is stored as `sample_moran_i`, which `mode_diagnostics` uses when present.
+- `export` leaves out genes whose loadings are all NaN (genes outside the fit in a per-sample
+  file).
+
 ### Re-analysis helpers
 
 - `ContrastInference.subset(samples, in_a, strata=None)` re-tests a sub-contrast of the

@@ -232,6 +232,37 @@ they do not carry a group-direction sign. The signed biological object is each r
 component of the group-A minus group-B cross-covariance matrix. Per-sample mode
 covariances are stored to aid interpretation.
 
+### Where multi-sample results are written
+
+By default (`-o`) `shared`, `differential`, `cross-shared` and `cross-differential` write one
+file: every input sample's cells concatenated (`obs['sample']` names the sample), with their
+expression and the results. With many fits over the same samples these files mostly repeat the
+inputs' expression. Two options write one file per sample instead:
+
+- `--output-dir DIR` writes `DIR/<sample>.h5ad`: the sample's cells (obs and coordinates) and
+  the results, without expression.
+- `--in-place` adds the results to each input file, next to its expression. Give every fit its
+  own `--analysis-id`: a fit replaces an earlier one with the same id in the same file. Writes
+  go to a copy of the file under a lock, which then replaces the file in one step, so fits
+  running in parallel on the same samples and readers of the files are safe (on Windows the
+  lock is missing: run `--in-place` fits one at a time there).
+
+```bash
+tanpopo differential -ia A1.h5ad -ia A2.h5ad -ib B1.h5ad -ib B2.h5ad \
+  -id A_vs_B_fibroblasts --label-key cell_type --labels Fibroblasts --in-place
+```
+
+In each sample's file the cell scores cover that sample's cells (NaN for cells the fit did not
+analyse) and the gene loadings that sample's genes (NaN for genes outside the fit, which uses the
+genes of all its samples). The record `uns['tanpopo'][analysis_id]` is the fit's full record
+(values, per-sample statistics, inference, settings) plus `members`: the fit's `samples`, their
+result `files` and `inputs` (paths relative to this file's folder) and the `sample` this file
+holds, so any one file leads to the others. Fits read their inputs without stored results, so
+files that collect many fits stay quick to fit. `tanpopo export`, `plot` and `cluster` work on
+any of the files; `export --diagnostics` gives the same table as for the combined file, because
+the per-sample Moran's I is stored at fit time (`sample_moran_i`). With `--save-operators` every
+file gets its own copy of the stored operators.
+
 ## Differential inference
 
 `differential` and `cross-differential` (covariance objectives) build one exact gene-space

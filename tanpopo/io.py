@@ -1,6 +1,12 @@
 from __future__ import annotations
 
+import os
+import shutil
+from contextlib import contextmanager
+from pathlib import Path
+
 import numpy as np
+import pandas as pd
 
 from tanpopo.data import preprocess_anndata, preprocess_anndata_shared_genes
 from tanpopo.results import register_cross_result, register_program_result
@@ -33,10 +39,42 @@ def load_preprocess_sample(fname, verbose=False, **kwargs):
     return adata
 
 
-def load_preprocess_samples(fnames, sample_names=None, verbose=False, **kwargs):
+def _elem_io():
+    try:
+        from anndata.io import read_elem, write_elem
+    except ImportError:  # anndata < 0.11
+        from anndata.experimental import read_elem, write_elem
+    return read_elem, write_elem
+
+
+def read_lean(fname, layer=None, spatial_key="spatial"):
+    """Read only what a multi-sample fit uses: obs, var, the analysed matrix and the coordinates.
+
+    Stored results (``tanpopo_*`` obsm, varm and var columns, uns) and other layers are skipped, so a
+    file that collects the results of many fits (``--in-place``) does not slow later fits down.
+    """
+    import h5py
+
     ad = _anndata()
+    read_elem, _ = _elem_io()
+    with h5py.File(fname, "r") as f:
+        matrix = read_elem(f["layers"][layer] if layer else f["X"])
+        var = read_elem(f["var"])
+        var = var[[c for c in var if not str(c).startswith("tanpopo_")]]
+        return ad.AnnData(
+            X=None if layer else matrix,
+            obs=read_elem(f["obs"]),
+            var=var,
+            layers={layer: matrix} if layer else None,
+            obsm={spatial_key: read_elem(f["obsm"][spatial_key])},
+        )
+
+
+def load_preprocess_samples(fnames, sample_names=None, verbose=False, lean=False, **kwargs):
+    ad = _anndata()
+    read = (lambda fname: read_lean(fname, kwargs.get("layer"))) if lean else ad.read_h5ad
     with timed("Loading data", verbose):
-        adatas = [ad.read_h5ad(fname) for fname in fnames]
+        adatas = [read(fname) for fname in fnames]
         preprocess_anndata_shared_genes(adatas, **kwargs)
         sample_names = name_samples(fnames, sample_names)
     return adatas, sample_names
@@ -278,3 +316,108 @@ def store_cross_result(adata, model, analysis_id):
         analysis_type="cross",
     )
     store_mode_statistics(record, model, "default")
+
+
+def _is_result(key):
+    return str(key).startswith("tanpopo_") and key != "tanpopo_covariates"
+
+
+def _store_sample_moran(combined, record, sample_names):
+    """Per-sample Moran's I of each program's cell scores, so diagnostics can be read from one sample's file."""
+    from tanpopo.diagnostics import _sample_moran
+
+    for variant, spec in record.get("results", {}).items():
+        key = spec.get("modes_key")
+        metadata = record.get("result_metadata", {}).get(variant, {})
+        radius = (metadata.get("model") or {}).get("radius")
+        if key in combined.obsm and radius is not None:
+            scores = np.asarray(combined.obsm[key], dtype=float)
+            metadata["sample_moran_i"] = _sample_moran(combined, scores, float(radius), list(sample_names))
+
+
+@contextmanager
+def _locked(path):
+    """Hold an exclusive lock on ``path`` (via a hidden lock file beside it) across processes."""
+    with open(path.with_name(f".{path.name}.lock"), "w") as handle:
+        try:
+            import fcntl
+        except ImportError:  # ponytail: no cross-process lock on Windows; run --in-place fits one at a time there
+            fcntl = None
+        if fcntl is not None:
+            fcntl.flock(handle, fcntl.LOCK_EX)
+        yield
+
+
+def _add_in_place(path, analysis_id, record, obs_names, obsm, var, varm):
+    """Add one sample's results to its h5ad: write a locked copy, then replace the file in one step."""
+    import h5py
+
+    read_elem, write_elem = _elem_io()
+    gzip = {"compression": "gzip"}
+    tmp = path.with_name(f".{path.name}.tanpopo-tmp")
+    with _locked(path):
+        shutil.copyfile(path, tmp)
+        with h5py.File(tmp, "a") as f:
+            cells = pd.Index(read_elem(f["obs"][f["obs"].attrs["_index"]])).astype(str)
+            genes = pd.Index(read_elem(f["var"][f["var"].attrs["_index"]])).astype(str)
+            for key, value in obsm.items():
+                frame = pd.DataFrame(value, index=obs_names).reindex(cells)
+                write_elem(f["obsm"], key, frame.to_numpy(), dataset_kwargs=gzip)
+            for key, value in varm.items():
+                frame = pd.DataFrame(np.asarray(value), index=var.index).reindex(genes)
+                write_elem(f["varm"], key, frame.to_numpy(), dataset_kwargs=gzip)
+            order = [str(c) for c in f["var"].attrs["column-order"]]
+            for column, values in var.items():
+                fill = False if values.dtype == bool else np.nan
+                write_elem(f["var"], column, values.reindex(genes, fill_value=fill).to_numpy())
+                order += [] if column in order else [column]
+            if len(var.columns):
+                f["var"].attrs["column-order"] = order
+            if "tanpopo" in f["uns"]:
+                write_elem(f["uns"]["tanpopo"], analysis_id, record)
+            else:
+                write_elem(f["uns"], "tanpopo", {analysis_id: record})
+        os.replace(tmp, path)
+
+
+def write_sample_files(combined, sample_names, fnames, analysis_id, output_dir=None):
+    """Write each sample's share of a multi-sample result to one file per sample.
+
+    With ``output_dir``, ``output_dir/<sample>.h5ad`` holds the sample's cells (obs and coordinates) and
+    the results, without expression. Without it, the results are added to each sample's input file:
+    cell scores (NaN for cells the fit did not analyse) and gene loadings (NaN for genes it did not use)
+    aligned to the file's own cells and genes. Either way each file carries the analysis record, with
+    ``members``: every sample of the fit, its result file and its input file (paths relative to the
+    file's folder), and the sample the file holds.
+    """
+    ad = _anndata()
+    analysis_id = str(analysis_id)
+    names = [str(name) for name in sample_names]
+    fnames = [Path(f) for f in fnames]
+    if output_dir is not None:
+        Path(output_dir).mkdir(parents=True, exist_ok=True)
+        targets = [Path(output_dir) / f"{name}.h5ad" for name in names]
+    else:
+        targets = fnames
+    record = combined.uns["tanpopo"][analysis_id]
+    _store_sample_moran(combined, record, names)
+    obsm_keys = [k for k in combined.obsm if _is_result(k)]
+    var = combined.var[[c for c in combined.var if _is_result(c)]]
+    varm = {k: np.asarray(combined.varm[k]) for k in combined.varm if _is_result(k)}
+    sample = combined.obs["sample"].astype(str).to_numpy()
+    for name, target in zip(names, targets):
+        here = target.resolve().parent
+        relative = [os.path.relpath(Path(p).resolve(), here) for p in (*targets, *fnames)]
+        members = {"samples": names, "files": relative[: len(names)], "inputs": relative[len(names) :], "sample": name}
+        own = {**record, "members": members}
+        rows = sample == name
+        obs_names = combined.obs_names[rows].str.removesuffix(f"-{name}")
+        obsm = {k: np.asarray(combined.obsm[k])[rows] for k in obsm_keys}
+        if output_dir is None:
+            _add_in_place(target, analysis_id, own, obs_names, obsm, var, varm)
+            continue
+        obs = combined.obs.loc[rows].drop(columns="sample")
+        obs.index = obs_names
+        obsm["spatial"] = np.asarray(combined.obsm["spatial"])[rows]
+        piece = ad.AnnData(obs=obs, var=var, obsm=obsm, varm=varm, uns={"tanpopo": {analysis_id: own}})
+        piece.write_h5ad(target, compression="gzip")

@@ -141,3 +141,54 @@ def test_differential_cli_saves_operators_and_infer_recomputes(tmp_path: Path):
     for key in ("pvalues", "sequential_pvalues"):
         np.testing.assert_allclose(second[key], first[key])
     np.testing.assert_allclose(second["heldout"]["statistic"], first["heldout"]["statistic"])
+
+
+def test_multi_sample_results_per_sample_file(tmp_path: Path):
+    """--output-dir and --in-place hold the same results as one combined file (-o), per sample."""
+    import pandas as pd
+
+    paths = []
+    for i in range(4):
+        adata = _example_adata(seed=700 + i)
+        if i == 0:
+            adata = adata[:, :-1].copy()  # g11 missing here: the fit drops it, the others pad it
+        paths.append(tmp_path / f"s{i}.h5ad")
+        adata.write_h5ad(paths[-1])
+    base = ["-id", "d", "-r", "1.5", "-k", "2", "--min-counts", "0"]
+    fit = ["differential", "-ia", str(paths[0]), "-ia", str(paths[1])]
+    fit += ["-ib", str(paths[2]), "-ib", str(paths[3]), *base]
+    combined, folder = tmp_path / "combined.h5ad", tmp_path / "out"
+    for extra in (["-o", str(combined)], ["--output-dir", str(folder)], ["--in-place"]):
+        result = runner.invoke(app, fit + extra)
+        assert result.exit_code == 0, result.output
+    assert runner.invoke(app, fit + ["-o", str(combined), "--in-place"]).exit_code != 0
+
+    reference = ad.read_h5ad(combined)
+    key = "tanpopo_d_spot_modes"
+    for path in paths:
+        rows = (reference.obs["sample"] == path.stem).to_numpy()
+        own, piece = ad.read_h5ad(path), ad.read_h5ad(folder / path.name)
+        np.testing.assert_allclose(own.obsm[key], reference.obsm[key][rows])
+        np.testing.assert_allclose(piece.obsm[key], reference.obsm[key][rows])
+        assert own.X is not None and piece.X is None
+        members = own.uns["tanpopo"]["d"]["members"]
+        assert list(members["files"]) == list(members["inputs"]) == [p.name for p in paths]
+        assert members["sample"] == path.stem
+        assert list(piece.uns["tanpopo"]["d"]["members"]["inputs"]) == [f"../{p.name}" for p in paths]
+    loadings = ad.read_h5ad(paths[1]).varm["tanpopo_d_gene_loadings"]
+    assert np.isnan(loadings[-1]).all() and not np.isnan(loadings[:-1]).any()
+
+    for extra in (["--diagnostics"], []):
+        frames = []
+        for source in (combined, paths[2], folder / "s1.h5ad"):
+            out = tmp_path / f"export_{source.stem}.csv"
+            exported = runner.invoke(app, ["export", "-i", str(source), "-id", "d", "-o", str(out), *extra])
+            assert exported.exit_code == 0, exported.output
+            frames.append(pd.read_csv(out))
+        assert extra == [] or "moran_mean" in frames[0]  # one file holds one sample: Moran's I is stored
+        pd.testing.assert_frame_equal(frames[0], frames[1])
+        pd.testing.assert_frame_equal(frames[0], frames[2])
+
+    shared = ["shared", "-i", str(paths[0]), "-i", str(paths[1]), *base[2:], "-id", "s", "--in-place"]
+    assert runner.invoke(app, shared).exit_code == 0
+    assert {"d", "s"} <= set(ad.read_h5ad(paths[0]).uns["tanpopo"])

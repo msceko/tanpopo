@@ -282,7 +282,7 @@ def mode_diagnostics(adata, analysis_id, variant=None):
       genes, a gene excluded on one side counting as zero there; a large absolute value,
       the same genes on both sides, suggests spillover);
     - ``moran_mean``/``moran_min`` (classical Moran's I of the stored cell scores per sample,
-      see :func:`morans_i`) and ``depth_corr_mean``/``depth_corr_max_abs``.
+      see :func:`morans_i`; taken from ``sample_moran_i`` when the fit stored it) and ``depth_corr_mean``/``depth_corr_max_abs``.
     """
     import pandas as pd
 
@@ -342,8 +342,12 @@ def mode_diagnostics(adata, analysis_id, variant=None):
 
     scores = getattr(result, "spot_modes", None)
     radius = (metadata.get("model") or {}).get("radius")
-    if scores is not None and radius is not None and "spatial" in adata.obsm:
+    # Stored at fit time when the result was written per sample (one file then holds one sample's cells).
+    moran = _metadata_array(metadata, "sample_moran_i")
+    if moran is None and scores is not None and radius is not None and "spatial" in adata.obsm:
         moran = _sample_moran(adata, np.asarray(scores, dtype=float)[:, :k], float(radius), names)
+    if moran is not None:
+        moran = np.asarray(moran, dtype=float)[:, :k]
         frame["moran_mean"] = np.nanmean(moran, axis=0)
         frame["moran_min"] = np.nanmin(moran, axis=0)
 
